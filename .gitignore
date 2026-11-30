@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# secrets and generated files
+.env
+*.tfstate*
+.terraform/
+ground_truth/
