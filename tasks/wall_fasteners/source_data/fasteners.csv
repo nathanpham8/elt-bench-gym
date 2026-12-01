@@ -1,0 +1,17 @@
+fastener_id,sku,product_name,brand,fastener_type,corrosion_class,length_mm,head_style,has_sealing_washer,price_per_box,pieces_per_box,status
+501,BAR-SD-050,Halberd Coated Driller,Bardiche,self-drilling screw,coated carbon steel,50,hex,true,85.00,1000,active
+502,BAR-SD-038,Halberd Pancake Driller,Bardiche,self-drilling screw,410 stainless,38,pancake,false,120.00,1000,active
+503,BAR-MA-075,Poleaxe Anchor,Bardiche,masonry anchor,coated carbon steel,75,hex,false,64.00,200,active
+504,BAR-ST-040,Glaive Tapper,Bardiche,self-tapping screw,410 stainless,40,pan,true,96.00,800,active
+505,BAR-SD-060,Halberd Stainless Driller,Bardiche,self-drilling screw,410 stainless,60,hex,true,155.00,1000,active
+506,BAR-PC-050,Voulge Clip,Bardiche,panel clip,410 stainless,50,flat,false,110.00,500,discontinued
+507,VAN-SD-075,Van Driller 75,Vandrel,self-drilling screw,bi-metal 300 series,75,hex,true,310.00,1000,active
+508,VAN-MA-100,Van Anchor 100,Vandrel,masonry anchor,410 stainless,100,hex,false,90.00,200,active
+509,VAN-ST-050,Van Tapper 50,Vandrel,self-tapping screw,bi-metal 300 series,50,pan,true,220.00,800,active
+510,TOL-MA-090,Tolvane Anchor 90,Tolvane,masonry anchor,410 stainless,90,flat,false,84.00,200,active
+511,TOL-SD-060,Tolvane Driller 60,Tolvane,self-drilling screw,410 stainless,60,hex,true,40.00,1000,discontinued
+512,BRX-ST-032,Brixholt Tapper 32,Brixholt,self-tapping screw,coated carbon steel,32,hex,false,48.00,800,active
+513,BRX-SL-060,Brixholt Sleeve 60,Brixholt,sleeve anchor,410 stainless,60,hex,false,75.00,100,active
+514,BRX-MA-075,Brixholt Anchor 75,Brixholt,masonry anchor,coated carbon steel,75,hex,false,30.00,200,discontinued
+515,GRM-PC-025,Grimsallow Clip 25,Grimsallow,panel clip,bi-metal 300 series,25,flat,false,100.00,500,discontinued
+516,GRM-SD-050,Grimsallow Driller 50,Grimsallow,self-drilling screw,410 stainless,50,hex,true,140.00,1000,active

@@ -1,0 +1,26 @@
+requirement_id,product_id,fastener_type,fasteners_per_square,required_corrosion_class,min_length_mm,max_length_mm,washer_required,head_style,specified_sku
+1001,101,masonry anchor,40,coated carbon steel,75,100,false,,
+1002,101,self-drilling screw,20,410 stainless,50,75,true,,TOL-SD-060
+1003,102,masonry anchor,35,410 stainless,75,100,false,,TOL-MA-090
+1004,102,self-tapping screw,15,coated carbon steel,30,40,false,hex,BRX-ST-032
+1005,103,self-drilling screw,80,coated carbon steel,38,65,true,hex,
+1006,103,self-tapping screw,10,410 stainless,40,50,true,pan,
+1007,104,self-drilling screw,70,bi-metal 300 series,50,80,true,,VAN-SD-075
+1008,104,self-tapping screw,12,bi-metal 300 series,40,60,false,,
+1009,105,self-drilling screw,90,coated carbon steel,38,60,true,hex,
+1010,106,self-drilling screw,50,410 stainless,50,65,false,hex,GRM-SD-050
+1011,114,masonry anchor,28,410 stainless,90,110,false,,VAN-MA-100
+1012,106,self-tapping screw,55,410 stainless,50,65,false,,
+1013,107,self-drilling screw,60,410 stainless,30,45,true,,
+1014,107,panel clip,10,coated carbon steel,20,60,false,,GRM-PC-025
+1015,108,self-drilling screw,45,coated carbon steel,38,60,false,flat,
+1016,108,masonry anchor,10,coated carbon steel,60,90,true,,
+1017,109,self-drilling screw,40,410 stainless,25,38,false,pancake,
+1018,109,self-tapping screw,8,coated carbon steel,30,45,false,,BRX-ST-032
+1019,111,masonry anchor,5,coated carbon steel,50,80,false,,
+1020,112,self-tapping screw,100,bi-metal 300 series,50,60,false,pan,VAN-ST-050
+1021,112,self-drilling screw,100,bi-metal 300 series,75,90,true,,VAN-SD-075
+1022,113,panel clip,20,410 stainless,40,60,false,,
+1023,114,masonry anchor,20,410 stainless,80,120,false,,
+1024,101,panel clip,5,coated carbon steel,20,60,false,,
+1025,115,self-tapping screw,60,coated carbon steel,30,40,false,,

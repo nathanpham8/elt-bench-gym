@@ -1,0 +1,11 @@
+column_name,column_description
+requirement_id,unique identifier of the requirement
+product_id,the wall product that needs the fastener
+fastener_type,type of fastener needed
+fasteners_per_square,number of fasteners needed per square of installed wall (one square is 100 square feet)
+required_corrosion_class,"the minimum corrosion class, from lowest to highest: coated carbon steel, 410 stainless, bi-metal 300 series"
+min_length_mm,minimum fastener length in millimeters (inclusive)
+max_length_mm,maximum fastener length in millimeters (inclusive)
+washer_required,whether a sealing washer is required
+head_style,required head style (empty means any)
+specified_sku,the SKU of the catalog fastener the requirement is specified to (empty means none)

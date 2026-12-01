@@ -47,3 +47,46 @@ ELT-Bench commit 3b068d5. Airbyte 1.5.1. Snowflake trial account created 2026-11
 
 - Setup scripts still hard-code my Snowflake account name. Make it a setting before submission.
 - Decide where solutions for official tasks live. The lab does not publish reference SQL so that solutions do not leak. My hand-built solution is kept out of this repo for now.
+
+## Model screen: rule written before results
+
+Qwen passes if at least half its answers run and at least one answer earns credit beyond the key column. If it passes, it is the project model. If every answer is fully correct, it still passes, and we note that this task is too easy to give training signal and the pilot needs a harder one. If it fails, list the larger open-weight models on my Tinker account with price, context, tool calling and retirement date, and we pick one together.
+
+## 2026-12-01: Model screen v1 result
+
+Qwen3.6-35B-A3B FAILED screen v1 under the rule as written. One-shot SQL screen, not the full task. 3 of 16 answers ran (positions 0 of 8, locations 3 of 8); the rule needed at least half. The second condition held: three answers earned credit beyond the key (6 of 7 non-key columns each, highest_paid_employee wrong in all three). Cost $0.26 at list price, 12,000 output tokens and 56 seconds per answer on average.
+
+Why v1 was a weak stand-in for the real task:
+
+- Blind prompt. The source schemas list column names and descriptions but no types or values. Salary is text such as US$57,500.00. Four of the five positions SQL errors were that cast. An agent with tools could look.
+- The 16,384-token cap with heavy thinking. Six of 16 answers were still thinking when cut off and counted as not run. If all six had run, the total would have been 9 of 16 and the verdict would have flipped. The cap was set before results and was not changed afterwards.
+
+Finding: per-turn thinking length must be controlled in real attempts. One turn used 12,000 tokens on average and hit the cap in 6 of 16 answers. With a 64K context, a few such turns would fill the window before a multi-turn attempt ends, so a cap per turn, a lower thinking setting, or thinking off is a design requirement of the environment, not a detail.
+
+## Model screen v2: rule written before results
+
+Changes from v1: the prompt adds column types and three sample rows per source table; maximum output 4,096 tokens per turn; cut-offs count as not run; and the model gets execution feedback: if its SQL fails, show it the database error and let it answer again, up to two repair turns, scoring the last answer. Candidates: GLM-5.3-Flash, DeepSeek-V4.1-Flash and Qwen3.6-35B-A3B. Each is tested with thinking off and with thinking on at the renderer's supported setting, under the same cap. A model-setting pair passes if at least half its final answers run and at least one earns credit beyond the key. Score each pair by expected credit per answer: run share times mean share of non-key columns matched, on final answers. Choice: highest score wins; if two pairs are within 0.1, prefer thinking off, then the pair cheaper to train per 30-turn attempt. Budget flag: if the winner's estimated cost for one group of 8 thirty-turn attempts, sampling plus training, is over 10 dollars, say so and we decide together. If none pass, stop and we discuss. Otherwise as in v1: positions and locations, 8 samples each, temperature 1.0, a zero-copy clone of ELT_HAND, the Stage 2 comparator. Run samples concurrently where the service allows.
+
+Settings fixed before sampling (v2). Six pairs: GLM-5.3-Flash low effort (standing in for thinking off, because GLM cannot turn thinking off; "prefer thinking off" does not apply to it) and high effort (its thinking on); DeepSeek-V4.1-Flash off and low; Qwen3.6-35B-A3B off and thinking preserved in history. A truncated reply or one with no SQL counts as not run and gets no repair turn. Only a failing query gets the database error and a repair turn. Cost is list price with no cached-token discount. Run limit $4 at list price. Merge check, 3-turn toy conversation in tool-result shape, training tokens merged vs unmerged: GLM (low, high) 603 vs 1,359 (1 datum); DeepSeek off 430 vs 1,138, low 800 vs 1,903; Qwen off 421 vs 1,105, preserved 766 vs 1,795; Qwen default thinking did not merge (it strips earlier thinking). 30-turn cost model: 4,000-token start, 700 tokens of tool output per turn, measured mean output per turn, history billed at the cached prefill rate.
+
+## Model screen v2 result (2026-12-01)
+
+Choice by the pre-written rule: Qwen3.6-35B-A3B with thinking off, score 0.929. Four pairs passed and were within 0.1 (GLM low 0.946, GLM high 0.938, Qwen off 0.929, DeepSeek off 0.911); "prefer thinking off" then "cheaper to train per 30-turn attempt" decided it ($0.049 vs $0.185 for DeepSeek off). 16 answers per pair, so the four are a tie on quality. DeepSeek low 0.312 and Qwen preserved 0.0 failed: both were cut off at 4,096 tokens (9 and 16 of 16). Run cost $0.51. Estimated group of 8 thirty-turn attempts: $1.17, under the $10 flag. Not verified: cached-token pricing and the merge behavior on real multi-turn rollouts.
+
+Notes: Qwen off had 9 of 16 fully correct, so human_resources is near its ceiling for training signal; the pilot needs a harder task. In two DeepSeek-low answers the model quoted its output column names and the official evaluator's ORDER BY failed, scoring the table 0.
+
+GLM-5.3-Flash is the documented alternative, in the same score band with more answers fully correct at about 2.6 times the cost per attempt, to compare in the pilot if budget allows.
+
+Open question for build step 2: should our comparator match the official evaluator when a model quotes its column names (the official evaluator's ORDER BY fails and the table scores 0)?
+
+## 2026-12-01: what the lab's mutation operators and comparator do and do not see
+
+1. Operators are narrow. `join_key` acts only on tables written with three-part names (catalog.schema.table) joined with `=`; it never acts on CTEs or other joins. `drop_filter` sees only WHERE and HAVING, not JOIN ... ON. The INNER/LEFT operator sees only joins with an ON. CASE conditions and arithmetic other than `x * 100` and ROUND are not mutated. A task's solution has to be written so that the operators can reach the rules we care about.
+
+2. `mutants()` samples 3 per operator by default. Running all of them, with sqlglot 30.35 and 27.29, gives 71 and 79 mutants on our two queries. The difference is `join_key`: from sqlglot 28 the `from` argument is stored as `from_`, so `mutate.py` no longer sees the FROM table and skips those join keys. The version of sqlglot changes the test. Report it with any result.
+
+3. The typed comparator does not see ROUND. Dropping `ROUND(x, 2)` passes it, as does rounding to one decimal place. The `scale` operator's ROUND half therefore cannot be caught by this grader. Our percentages are unrounded, so only the `* 100` half is tested.
+
+4. Equivalent mutants exist and were listed, not hidden: 6 of 79 (sqlglot 27.29, pinned in scripts/checks/requirements.txt) survive, each with a written reason in scripts/checks/mutation_survivors.json. An earlier version had two survivors that were gaps in our data, not equivalences: no type led on total while losing on average, and no system lacked an active product. Both were closed by adding rows. The tie-break mutants that drop the last key are order-dependent: caught in 4 to 12 of 21 shuffled row orders across runs, so one run proves nothing about them.
+
+5. The operators miss two of our rules, so we test them with hand-written mutants in scripts/checks/rule_check.py, which tests the square-foot conversion and the discontinued-spec rule.

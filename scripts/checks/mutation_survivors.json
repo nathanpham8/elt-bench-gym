@@ -1,0 +1,8 @@
+{
+ "wall_system_market|join_type|INNER JOIN -> LEFT JOIN (elt.wall_fasteners.fastener_requirements AS r)": "Equivalent on this data: the added row is stucco's product with no requirement, whose type and pieces are NULL, so demand stays 0 and the top type stays NULL. NULL ordering (DuckDB last, Snowflake first on DESC) would matter only for a system that has both a product with requirements and one without. Not tested in Snowflake.",
+ "wall_system_market|aggregate|COUNT(x) -> COUNT(DISTINCT x): COUNT(p.product_id)": "Equivalent: product_id is unique in the active_products rows joined, so distinct changes nothing.",
+ "fastener_type_opportunity|join_type|INNER JOIN -> LEFT JOIN (elt.wall_fasteners.wall_products AS p)": "Equivalent: the WHERE p.status = 'active' filter removes the rows a LEFT JOIN would add (NULL status).",
+ "fastener_type_opportunity|join_type|INNER JOIN -> LEFT JOIN (class_rank AS cr)": "Equivalent on valid data: class_rank holds all three classes, so every requirement matches. A misspelled class would differ.",
+ "fastener_type_opportunity|join_type|INNER JOIN -> LEFT JOIN (elt.wall_fasteners.fasteners AS f)": "Equivalent: the WHERE f.brand = 'Bardiche' filter removes the rows a LEFT JOIN would add (NULL brand).",
+ "fastener_type_opportunity|join_type|INNER JOIN -> LEFT JOIN (class_rank AS fr)": "Equivalent: the WHERE fr.class_rank >= d.class_rank filter removes the rows a LEFT JOIN would add (NULL rank)."
+}

@@ -1,0 +1,39 @@
+models:
+  - name: wall_system_market
+    description: Each record represents a wall system. Discontinued wall products are not counted anywhere.
+    columns:
+      - name: system_id
+        description: Unique identifier for the wall system.
+      - name: system_name
+        description: Name of the wall system.
+      - name: num_active_products
+        description: Number of active products in the wall system, replace NULL values with 0.
+      - name: num_manufacturers
+        description: Number of distinct manufacturers with an active product in the wall system, replace NULL values with 0.
+      - name: yearly_fastener_demand
+        description: Number of fasteners the active products of the wall system need per year, replace NULL values with 0. Fastener rates are per square, installed area is in square feet, and one square is 100 square feet.
+      - name: open_fastener_demand
+        description: The part of yearly_fastener_demand that is open, replace NULL values with 0. A requirement is open if it has no specified SKU, or if its specified fastener is discontinued. Otherwise it is pre-specified.
+      - name: open_demand_pct
+        description: The percentage of yearly_fastener_demand that is open. NULL if the wall system has no demand.
+      - name: top_fastener_type
+        description: The fastener type with the highest yearly demand in the wall system, with ties broken by the ascending order of the fastener type. NULL if the wall system has no demand.
+  - name: fastener_type_opportunity
+    description: Each record represents a fastener type that appears in the fasteners table or the fastener_requirements table. Discontinued wall products are not counted anywhere.
+    columns:
+      - name: fastener_type
+        description: Unique identifier for the fastener type.
+      - name: yearly_fastener_demand
+        description: Number of fasteners of the type that active products need per year, replace NULL values with 0. Fastener rates are per square, installed area is in square feet, and one square is 100 square feet.
+      - name: open_fastener_demand
+        description: The part of yearly_fastener_demand that is open, replace NULL values with 0. A requirement is open if it has no specified SKU, or if its specified fastener is discontinued. Otherwise it is pre-specified.
+      - name: leading_specified_brand
+        description: The brand with the highest pre-specified demand for the type, with ties broken by the ascending order of the brand. NULL if the type has no pre-specified demand.
+      - name: leading_brand_share_pct
+        description: The percentage of the type's pre-specified demand that belongs to the leading specified brand. NULL if the type has no pre-specified demand.
+      - name: num_brands
+        description: Number of distinct brands that offer an active fastener of the type, replace NULL values with 0.
+      - name: own_brand_fit_pct
+        description: The percentage of the type's open demand that our own brand, Bardiche, fits. Bardiche fits an open requirement if one single active Bardiche fastener of the required type has a corrosion class that meets or exceeds the required class (coated carbon steel, then 410 stainless, then bi-metal 300 series), a length within the required range (minimum to maximum, inclusive at both ends), a sealing washer if one is required, and the required head style if one is given. 0 if nothing fits, NULL if the type has no open demand.
+      - name: lowest_price_per_piece
+        description: The lowest price per box divided by pieces per box among the active fasteners of the type, over all brands. NULL if the type has no active fastener.

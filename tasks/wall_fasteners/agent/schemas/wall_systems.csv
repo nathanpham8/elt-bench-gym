@@ -1,0 +1,3 @@
+column_name,column_description
+system_id,unique identifier of the wall system
+system_name,name of the wall system

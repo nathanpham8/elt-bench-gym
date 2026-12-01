@@ -1,0 +1,16 @@
+product_id,product_name,manufacturer,system_id,installed_area_sqft,status
+101,StoneTie Veneer,Hallowick,1,1200000,active
+102,ThinBrick Classic,Thessary,1,800000,active
+103,RibSpan 24,Norvane,2,2500000,active
+104,RibSpan 36,Norvane,2,1800000,active
+105,FlatLock Panel,Quillstead,2,3000000,discontinued
+106,OpenJoint Terracotta,Ferrowen,3,900000,active
+107,VentShield Composite,Hallowick,3,600000,active
+108,FoamCoat,Ulvecott,4,1500000,active
+109,DrainCoat,Ulvecott,4,700000,active
+110,ThreeCoat Stucco,Thessary,5,2000000,active
+111,OneCoat Stucco,Thessary,5,400000,discontinued
+112,StickWall 2500,Quillstead,6,500000,active
+113,UnitWall 5000,Ferrowen,6,300000,active
+114,PanelCast 8,Hallowick,7,1000000,active
+115,DutchLap Siding,Thessary,8,900000,discontinued

@@ -1,0 +1,7 @@
+column_name,column_description
+product_id,unique identifier of the wall product
+product_name,name of the wall product
+manufacturer,manufacturer of the wall product
+system_id,the wall system the product belongs to
+installed_area_sqft,area of the product installed per year in square feet
+status,active or discontinued

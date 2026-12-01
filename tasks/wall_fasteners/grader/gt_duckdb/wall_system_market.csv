@@ -1,0 +1,9 @@
+system_id,system_name,num_active_products,num_manufacturers,yearly_fastener_demand,open_fastener_demand,open_demand_pct,top_fastener_type
+1,brick veneer,2,2,1180000.0,780000.0,66.10169491525424,masonry anchor
+2,metal panel,2,1,3726000.0,2466000.0,66.18357487922705,self-drilling screw
+3,rainscreen,2,2,1365000.0,915000.0,67.03296703296704,self-drilling screw
+4,EIFS,2,1,1161000.0,1105000.0,95.17657192075797,self-drilling screw
+5,stucco,1,1,0.0,0.0,,
+6,curtain wall,2,2,1060000.0,60000.0,5.660377358490566,self-drilling screw
+7,precast concrete,1,1,480000.0,200000.0,41.666666666666664,masonry anchor
+8,vinyl siding,0,0,0.0,0.0,,

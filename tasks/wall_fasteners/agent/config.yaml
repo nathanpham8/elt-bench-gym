@@ -1,0 +1,4 @@
+duckdb:
+  config:
+    database: elt
+    schema: wall_fasteners

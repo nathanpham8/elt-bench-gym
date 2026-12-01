@@ -1,0 +1,13 @@
+column_name,column_description
+fastener_id,unique identifier of the catalog fastener
+sku,SKU of the fastener
+product_name,name of the fastener
+brand,brand of the fastener
+fastener_type,type of the fastener
+corrosion_class,"corrosion class of the fastener, from lowest to highest: coated carbon steel, 410 stainless, bi-metal 300 series"
+length_mm,length in millimeters
+head_style,head style of the fastener
+has_sealing_washer,whether the fastener has a sealing washer
+price_per_box,price per box
+pieces_per_box,number of pieces in a box
+status,active or discontinued
