@@ -90,3 +90,21 @@ Open question for build step 2: should our comparator match the official evaluat
 4. Equivalent mutants exist and were listed, not hidden: 6 of 79 (sqlglot 27.29, pinned in scripts/checks/requirements.txt) survive, each with a written reason in scripts/checks/mutation_survivors.json. An earlier version had two survivors that were gaps in our data, not equivalences: no type led on total while losing on average, and no system lacked an active product. Both were closed by adding rows. The tie-break mutants that drop the last key are order-dependent: caught in 4 to 12 of 21 shuffled row orders across runs, so one run proves nothing about them.
 
 5. The operators miss two of our rules, so we test them with hand-written mutants in scripts/checks/rule_check.py, which tests the square-foot conversion and the discontinued-spec rule.
+
+## 2026-12-01: Tinker smoke test
+
+Setup: separate environment ~/venvs/tinker (tinker 0.41.0, cookbook a8e719a, CPU-only PyTorch), so cookbook dependencies cannot change the dbt and evaluator setup.
+
+Expected: the key works, sampling returns a log-probability per token, loss falls. Saw all three. The account lists 41 model entries. The first half of cookbook tutorial 102 (Qwen3.5-4B, 8 examples, 15 steps, 23,970 tokens) took loss from 2.72 to 0.002 in 115 s, about $0.018 at list price. Afterward the model repeated two training answers word for word, and on an untrained question it named functions that do not exist in the cookbook or the SDK.
+
+Reading: training loss on 8 memorized examples says nothing about new questions. This was supervised training. The RL loss is untested.
+
+Correction: the smoke test relied on the renderer's has_extension_property flag to say which models can merge an episode into one training example. The later merge check showed the flag is not reliable: Qwen3.6 reports False, but merges with thinking off or preserved.
+
+## 2026-12-01: LocalStack loses the S3 sources when it stops
+
+Expected: the source services keep their data across a restart, as Postgres and Mongo do. Saw: LocalStack's volume holds 23 kB. Its 296 MB of objects live in memory and in temporary files that exist only while the process runs. Restarting only that container took S3 from 75 buckets and 130 objects to 0 and 0.
+
+Why it matters: every task with an S3 source would fail to load after a VM restart, and the attempt would be scored as if the model had failed. Setup passes every check on the first day and breaks on the second.
+
+Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scripts, verifies every object, and exits with an error if one is missing. scripts/up.sh runs it after starting the services. After the reload all 130 objects matched the pre-restart inventory in size and checksum, also when repeated with only the 130 source files left on disk. Not tested: a full VM stop and start, and an Airbyte sync afterward.

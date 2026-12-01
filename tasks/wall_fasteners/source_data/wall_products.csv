@@ -14,3 +14,6 @@ product_id,product_name,manufacturer,system_id,installed_area_sqft,status
 113,UnitWall 5000,Ferrowen,6,300000,active
 114,PanelCast 8,Hallowick,7,1000000,active
 115,DutchLap Siding,Thessary,8,900000,discontinued
+116,SeamLock 18,Quillstead,2,1000000,active
+117,OpenGrid Panel,Thessary,3,750000,active
+118,CleanCoat,Norvane,4,800000,active

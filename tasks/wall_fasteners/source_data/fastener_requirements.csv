@@ -24,3 +24,8 @@ requirement_id,product_id,fastener_type,fasteners_per_square,required_corrosion_
 1023,114,masonry anchor,20,410 stainless,80,120,false,,
 1024,101,panel clip,5,coated carbon steel,20,60,false,,
 1025,115,self-tapping screw,60,coated carbon steel,30,40,false,,
+1026,116,self-drilling screw,60,coated carbon steel,38,65,true,hex,BAR-SD-050
+1027,116,self-tapping screw,8,coated carbon steel,30,45,false,hex,
+1028,117,panel clip,16,410 stainless,20,60,false,,
+1029,118,self-drilling screw,30,coated carbon steel,40,60,false,,
+1030,118,masonry anchor,6,410 stainless,90,120,false,,
