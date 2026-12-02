@@ -227,3 +227,7 @@ __marimo__/
 *.tfstate*
 .terraform/
 ground_truth/
+
+# local test
+third_party/
+runs/

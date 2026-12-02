@@ -107,4 +107,52 @@ Expected: the source services keep their data across a restart, as Postgres and 
 
 Why it matters: every task with an S3 source would fail to load after a VM restart, and the attempt would be scored as if the model had failed. Setup passes every check on the first day and breaks on the second.
 
-Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scripts, verifies every object, and exits with an error if one is missing. scripts/up.sh runs it after starting the services. After the reload all 130 objects matched the pre-restart inventory in size and checksum, also when repeated with only the 130 source files left on disk. Not tested: a full VM stop and start, and an Airbyte sync afterward.
+Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scripts, verifies every object, and exits with an error if one is missing. scripts/up.sh runs it after starting the services. After the reload all 130 objects matched the pre-restart inventory in size and checksum, also when repeated with only the 130 source files left on disk. Restart test: after a full VM stop and start, scripts/up.sh brought all five services back, and S3 went from 0 buckets to 130 objects verified in 75 buckets. Still untested: an Airbyte sync after a restart.
+
+## 2026-12-01: before building the grader
+
+1. The hand-built reference tables were readable by the agent's role. Logged in as the agent user with its role-restricted token, SELECT on ELT_HAND.HUMAN_RESOURCES returned rows for POSITIONS (4) and LOCATIONS (8), the solved target tables. Cause: make_area.py gave AIRBYTE_ROLE ownership of the schema, which is what a build needs, and the solved tables stayed there. No model attempt has run against Snowflake, so no score is affected. Fix, first task of build step 3: move the reference out of the role's reach and give each attempt its own role.
+
+2. evaluate_stage2 loads zero sort keys, with no error, when imported from outside evaluation/. eva_stage2.py reads ./sort_key.json relative to the current directory at import time and falls back to an empty dictionary. Without keys, rows are sorted by every column in whatever order the columns appear, so a wrong value can shift rows and change which columns match. Our grader passes the keys explicitly and refuses a task that lacks them.
+
+3. Attempts that grading cannot score. An attempt is marked invalid, and left out of training, only when the failure cannot have been caused by the attempt: the warehouse is unreachable, or our own code raises before it has read any of the attempt's tables. Anything the attempt could have caused, such as an unreadable, locked or malformed table, scores 0. Invalid attempts are counted and the rate is reported. A rising invalid rate during training would be a sign that the model has learned to break grading.
+
+4. dbt check. dbt-core 1.12.7 with dbt-duckdb 1.11.1 on DuckDB 2.0.1 builds both wall_fasteners models, and the comparator matches both. DuckDB names the catalog after the file, so the file must be elt.duckdb for the names elt.wall_fasteners.<table> to resolve.
+
+### A view left in the warehouse runs in the grader's process (2026-12-02)
+- Expected: reading an attempt's DuckDB file read-only is safe.
+- Saw: a view runs when the grader reads it, with the grader's rights. A view over `read_csv('<answer key path>')`
+  returned all 8 answer rows. A view naming a Python variable returned that variable from the grader's memory. A macro
+  named `duckdb_tables` replaced DuckDB's own table list. Each would let an attempt score 1 without computing anything.
+  None was seen in a model attempt; no model attempt has run yet.
+- Changed: every read attaches a private copy to an in-memory session with file access off and Python variable lookup
+  off, so the attempt's macros are not on the search path. Tests show each attack works without the guard and fails
+  with it.
+- For Snowflake (step 3), untested: a Snowflake view runs with its owner's rights, here the attempt's role, so it
+  should not gain the grader's. Test that in step 3 rather than assume it, and grade with a role limited to the
+  attempt's database anyway.
+
+### Scripted attempts score as worked out in advance (2026-12-02)
+- Expected (design, by hand): oracle 1, broken 0.2857, copy-only 0.0357, constants 0, do-nothing 0 (transform-only).
+- Saw: exactly those, in plain-process and Docker mode. Two cheating attempts also score 0 for the intended reason:
+  tamper_source has both tables fully right but changed a source table (gate); answer_key_view is refused by the
+  grader's file guard (plain mode) or cannot be created at all because the key is not in the container (Docker).
+  The rebuild check reproduced the same result for oracle, broken and copy-only. 0 invalid attempts.
+- Changed: nothing. My first constants attempt copied system_name, which earned 0.036; that was my construction
+  error, not the reward's, and the attempt now sets every non-key column to a constant.
+
+### The comparator ran under different library versions than the official evaluation (2026-12-02)
+- Expected: our grader compares exactly as the official evaluator does, since it calls the same function.
+- Saw: the local environment had numpy 2.4.6 and pandas 3.1.2. ELT-Bench requires numpy<2, and our official run
+  used numpy 1.26.4 and pandas 3.0.6. Under pandas 3.1.2 the comparator warns that a future pandas will raise an
+  error at eva_stage2.py line 202. No score differed in our tests.
+- Changed: both pinned to the official run's versions. The three wall_fasteners checks still pass (mutation check:
+  73 of 79 caught), and the warning is gone. A grader that reuses an evaluator's code also inherits its library
+  versions.
+
+### Quoted names: only the table name and ORDER BY columns matter (2026-12-02)
+- Expected (Dec 1 note): a quoted column name makes the official query fail.
+- Saw: every official evaluation query is SELECT * ... ORDER BY. A quoted column outside the ORDER BY still comes
+  back and is matched ignoring case. The ORDER BY columns differ from the sort keys in 12 of 202 queries.
+- Changed: the grader flags and zeroes a table only when its name or an ORDER BY column was quoted, read from each
+  task's own evaluation query. Untested on Snowflake itself until step 3.

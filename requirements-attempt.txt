@@ -1,0 +1,4 @@
+# What a scripted attempt's sandbox needs: dbt with DuckDB, same versions as the host so both read the same file format.
+duckdb==2.0.1
+dbt-core==1.12.7
+dbt-duckdb==1.11.1

@@ -1,0 +1,177 @@
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from elt_rlvr import grader as grader_module
+from elt_rlvr.destinations.base import DestinationDown
+from elt_rlvr.destinations.duckdb import DuckDBDestination
+from elt_rlvr.episode import run_attempt
+from elt_rlvr.grader import Grader, GradingInvalid, answer_key
+from elt_rlvr.sandbox import LocalSandbox
+from elt_rlvr.scripted import act_for
+from elt_rlvr.tasks import load_local_task
+
+TASK = load_local_task("wall_fasteners")
+
+
+def test_creditable_columns_leave_out_keys_and_constant_guessable_columns():
+    key = answer_key(TASK)
+    assert "system_id" not in key["wall_system_market"]["creditable"]
+    assert len(key["wall_system_market"]["creditable"]) == 7
+
+
+def test_constant_guessable_column_is_not_creditable():
+    assert grader_module._constant_guessable(pd.Series(["0", "0.0", "0"]))
+    assert grader_module._constant_guessable(pd.Series([None, None], dtype=object))
+    assert not grader_module._constant_guessable(pd.Series(["0", "1"]))
+
+
+def test_same_state_graded_twice_gives_the_same_report(tmp_path):
+    dest = DuckDBDestination(tmp_path)
+    sandbox = LocalSandbox(dest)
+    from elt_rlvr.episode import _setup
+    area, before = _setup(TASK, dest, sandbox)
+    act_for("broken")(area, sandbox)
+    g = Grader(dest)
+    a, b = (g.grade(TASK, area, before, mode="transform_only") for _ in range(2))
+    a.pop("grade_seconds"), b.pop("grade_seconds")
+    assert a == b
+
+
+def test_wrong_comparator_version_is_refused(monkeypatch):
+    grader_module.official.cache_clear()
+    monkeypatch.setattr(grader_module, "EVA_STAGE2_SHA256", "0" * 64)
+    with pytest.raises(GradingInvalid, match="differs"):
+        grader_module.official()
+    grader_module.official.cache_clear()
+
+
+class FlakyDuckDB(DuckDBDestination):
+    """Warehouse unreachable at grading time, `failures` times."""
+    def __init__(self, runs, failures):
+        super().__init__(runs)
+        self.failures, self.calls = failures, 0
+
+    def list_tables(self, area):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise DestinationDown("unreachable")
+        return super().list_tables(area)
+
+
+def test_unreachable_once_is_retried(tmp_path):
+    dest = FlakyDuckDB(tmp_path, failures=1)
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act_for("oracle"), rebuild=False)
+    assert r["status"] == "graded" and r["reward"] == 1
+
+
+def test_unreachable_twice_is_invalid_not_zero(tmp_path):
+    dest = FlakyDuckDB(tmp_path, failures=2)
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act_for("oracle"), rebuild=False, log=tmp_path / "log.jsonl")
+    assert r["status"] == "invalid" and r["reward"] is None
+    assert '"status": "invalid"' in (tmp_path / "log.jsonl").read_text()
+
+
+def test_our_failure_before_reading_is_invalid(tmp_path, monkeypatch):
+    def boom(task):
+        raise RuntimeError("answer key unreadable")
+    monkeypatch.setattr(grader_module, "answer_key", boom)
+    dest = DuckDBDestination(tmp_path)
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act_for("oracle"), rebuild=False)
+    assert r["status"] == "invalid" and "before reading" in r["invalid_reason"]
+
+
+def test_broken_warehouse_at_start_is_invalid(tmp_path):
+    dest = DuckDBDestination(tmp_path, min_free_bytes=10**18)
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act_for("oracle"))
+    assert r["status"] == "invalid" and r["invalid_reason"].startswith("setup")
+
+
+def test_corrupt_file_left_by_the_attempt_scores_zero_not_invalid(tmp_path):
+    dest = DuckDBDestination(tmp_path)
+
+    def act(area, sandbox):
+        (area.run_dir / "area/elt.duckdb").write_bytes(b"garbage" * 1000)
+        return {"stop_reason": "submit", "project": None}
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act)
+    assert r["status"] == "graded" and r["gated"] and r["reward"] == 0
+
+
+def test_quoted_names_score_zero_but_record_what_they_would_have_scored(tmp_path):
+    class Folding(DuckDBDestination):
+        folds_unquoted_to = "upper"  # as Snowflake does: DuckDB keeps the names lower case, as quoting would
+
+    dest = Folding(tmp_path)
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act_for("oracle"), rebuild=False)
+    t = r["tables"]["wall_system_market"]
+    assert t["status"] == "quoted" and t["would_have"]["match"] and "quoted_names" in r["flags"]
+    assert r["reward"] == 0
+
+
+def test_only_quoting_that_breaks_the_official_query_counts(tmp_path):
+    class Folding(DuckDBDestination):
+        folds_unquoted_to = "upper"
+
+    g = Grader(Folding(tmp_path))
+    assert TASK.order_by["wall_system_market"] == ("system_id",)
+    assert g._quoted("WALL_SYSTEM_MARKET", ["SYSTEM_ID", "system_name"], ("system_id",)) == []  # still matched
+    assert g._quoted("WALL_SYSTEM_MARKET", ["system_id", "SYSTEM_NAME"], ("system_id",)) == ["system_id"]
+    assert g._quoted("wall_system_market", ["SYSTEM_ID"], ("system_id",)) == ["wall_system_market"]
+    assert Grader(DuckDBDestination(tmp_path))._quoted("t", ["system_id"], ("system_id",)) == []
+
+
+def test_extra_tables_are_logged_not_gated(tmp_path):
+    dest = DuckDBDestination(tmp_path)
+
+    def act(area, sandbox):
+        import duckdb
+        with duckdb.connect(str(area.run_dir / "area/elt.duckdb")) as con:
+            con.execute("create table wall_fasteners.scratch as select 1 a; create schema other")
+            con.execute("create table other.t as select 1 a")
+        return {"stop_reason": "submit", "project": None}
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act)
+    assert r["extra_tables"] == ["other.t", "wall_fasteners.scratch"] and not r["gated"]
+
+
+def test_report_and_log_are_saved(tmp_path):
+    dest = DuckDBDestination(tmp_path)
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act_for("broken"), log=tmp_path / "log.jsonl")
+    import json
+    saved = json.loads((tmp_path / r["attempt_id"] / "report.json").read_text())
+    assert saved["reward"] == r["reward"] and saved["settings"]["partial_factor"] == 0.5
+    assert not (tmp_path / r["attempt_id"] / "area").exists()
+
+
+def test_constant_guessable_column_earns_no_credit(tmp_path):
+    import shutil
+    from elt_rlvr.tasks import REPO
+    shutil.copytree(REPO / "tasks/wall_fasteners", tmp_path / "wall_fasteners")
+    gt = tmp_path / "wall_fasteners/grader/gt_duckdb/wall_system_market.csv"
+    df = pd.read_csv(gt, dtype=str)
+    df["num_manufacturers"] = "0"
+    df.to_csv(gt, index=False)
+    key = answer_key(load_local_task("wall_fasteners", tmp_path))
+    assert "num_manufacturers" not in key["wall_system_market"]["creditable"]
+    assert len(key["wall_system_market"]["creditable"]) == 6
+
+
+def test_round_trip_reads_text_so_large_ids_survive_a_null(tmp_path):
+    gold = pd.DataFrame({"id": ["9007199254740993", None]}, dtype=object)
+    got = grader_module._csv_round_trip(pd.DataFrame({"id": [9007199254740993, None]}, dtype=object), tmp_path / "t.csv")
+    assert grader_module._compare(gold, got, ["id"], [])["match"]
+
+
+def test_leftover_processes_are_stopped_before_grading(tmp_path):
+    dest = DuckDBDestination(tmp_path)
+    pids = []
+
+    def act(area, sandbox):
+        code, out = sandbox.run(area, ["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
+        pids.append(int(out.split()[-1]))
+        return {"stop_reason": "submit", "project": None}
+    run_attempt(TASK, dest, LocalSandbox(dest), act)
+    import time
+    time.sleep(0.5)
+    stat = Path(f"/proc/{pids[0]}/stat")
+    assert not stat.exists() or stat.read_text().split()[2] == "Z"

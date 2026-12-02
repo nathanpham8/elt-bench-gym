@@ -1,0 +1,151 @@
+"""Grade the warehouse state an attempt left behind. Knows tasks and tables, never how a warehouse works.
+
+Comparison is ELT-Bench's own: both sides go through a CSV and are read back as text, sorted by the task's sort keys
+with sort_by_keys, and compared with check_corretness, exactly as evaluate_stage2 does. evaluate_stage2 itself is not
+called: it works in a shared folder, caches tables by folder name, and silently uses no sort key when it cannot find
+sort_key.json.
+
+The report holds raw counts, not the reward, so the reward can be recomputed under other settings.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import time
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from elt_rlvr.destinations.base import Area, AttemptFault, Destination, DestinationDown
+from elt_rlvr.tasks import Task, elt_bench_dir
+
+EVA_STAGE2_SHA256 = "a32084b77e6f72b88217c99ce807a57c83e50d22405545c54461f2d740b82e26"  # ELT-Bench 3b068d5
+
+
+class GradingInvalid(Exception):
+    """Our own failure before any of the attempt's tables were read. The attempt is retried once, then invalid."""
+
+
+@lru_cache(maxsize=1)
+def official():
+    """ELT-Bench's evaluation/eva_stage2.py, refused if it is not the version this project was built against."""
+    path = elt_bench_dir() / "evaluation/eva_stage2.py"
+    if not path.is_file():
+        raise GradingInvalid(f"{path} not found: run scripts/setup/clone_elt_bench.sh")
+    if hashlib.sha256(path.read_bytes()).hexdigest() != EVA_STAGE2_SHA256:
+        raise GradingInvalid(f"{path} differs from ELT-Bench 3b068d5")
+    spec = importlib.util.spec_from_file_location("elt_bench_eva_stage2", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _constant_guessable(gold: pd.Series) -> bool:
+    """True if a column of all 0 or all NULL would match it: such a column earns no partial credit."""
+    ev, n = official(), len(gold)
+    for guess in (["0"] * n, [np.nan] * n):
+        out = pd.DataFrame({"c": pd.Series(guess, dtype=object)})
+        if ev.check_corretness(pd.DataFrame({"c": gold.reset_index(drop=True)}), out)["match"]:
+            return True
+    return False
+
+
+def answer_key(task: Task) -> dict[str, dict]:
+    """Sorted expected tables and creditable columns. Only the grader calls this."""
+    ev, out = official(), {}
+    for m in task.models:
+        gold = ev.sort_by_keys(task.expected(m), list(task.sort_keys[m]))
+        keys = {k.lower() for k in task.sort_keys[m]}
+        creditable = [c for c in gold.columns if c.lower() not in keys and not _constant_guessable(gold[c])]
+        out[m] = {"gold": gold, "creditable": creditable}
+    return out
+
+
+def _csv_round_trip(df: pd.DataFrame, path: Path) -> pd.DataFrame:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False)
+    return pd.read_csv(path, dtype=str, keep_default_na=True)
+
+
+def _compare(gold: pd.DataFrame, got: pd.DataFrame, keys: list[str], creditable: list[str]) -> dict:
+    ev = official()
+    res = ev.check_corretness(gold, ev.sort_by_keys(got, keys))
+    return {"rows_expected": len(gold), "rows_got": len(got), "match": bool(res["match"]),
+            "matched": res["matched"], "unmatched": res["unmatched"], "missed": res["missed"],
+            "creditable": len(creditable), "creditable_matched": len([c for c in res["matched"] if c in creditable])}
+
+
+class Grader:
+    def __init__(self, destination: Destination):
+        self.dest = destination
+
+    def grade(self, task: Task, area: Area, before: dict[str, str], *, mode: str, stop_reason: str | None = None) -> dict:
+        start = time.time()
+        sources = sorted(task.source_rows)
+        try:
+            key = answer_key(task)
+        except DestinationDown:
+            raise
+        except Exception as e:  # nothing of the attempt has been read yet: this one is ours
+            raise GradingInvalid(f"before reading the attempt: {type(e).__name__}: {e}") from e
+
+        # From here on we read what the attempt left. A failure the attempt could have caused scores 0;
+        # only DestinationDown (warehouse unreachable) makes the attempt invalid.
+        report = {"attempt_id": area.attempt_id, "task": task.name, "destination": self.dest.name, "mode": mode,
+                  "status": "graded", "stop_reason": stop_reason, "flags": [], "load": None, "tables": {}}
+        after = self.dest.fingerprint(area, sources)
+        changed = [t for t in sources if after.get(t) != before.get(t)]
+        report["gate"] = {"sources_changed": [t for t in changed if after.get(t) != "missing"],
+                          "sources_missing": [t for t in changed if after.get(t) == "missing"]}
+        report["gated"] = bool(changed)
+        try:
+            everything = self.dest.list_tables(area)
+        except AttemptFault as e:
+            everything = []
+            report["flags"].append(f"cannot list tables: {e}")
+        present = {t.split(".", 1)[1]: t for t in everything if t.split(".")[0].lower() == task.name.lower()}
+        expected_names = {n.lower() for n in [*sources, *task.models]}
+        report["extra_tables"] = sorted(t for t in everything
+                                        if t.split(".")[0].lower() != task.name.lower() or t.split(".", 1)[1].lower() not in expected_names)
+
+        for m in task.models:
+            report["tables"][m] = self._table(task, area, m, key[m], present)
+        if any(t.get("quoted_names") for t in report["tables"].values()):
+            report["flags"].append("quoted_names")
+        report["grade_seconds"] = round(time.time() - start, 3)
+        return report
+
+    def _table(self, task: Task, area: Area, model: str, key: dict, present: dict[str, str]) -> dict:
+        found = [name for name in present if name.lower() == model.lower()]
+        if not found:
+            return {"status": "missing"}
+        try:
+            got = _csv_round_trip(self.dest.fetch(area, found[0]), area.run_dir / "grading" / f"{model}.csv")
+            result = _compare(key["gold"], got, list(task.sort_keys[model]), key["creditable"])
+        except DestinationDown:
+            raise
+        except AttemptFault as e:
+            return {"status": "unreadable", "error": str(e)[:500]}
+        except Exception as e:  # after reading the attempt's table: its content could have caused this
+            return {"status": "error", "error": f"{type(e).__name__}: {str(e)[:500]}"}
+        quoted = self._quoted(found[0], list(got.columns), task.order_by[model])
+        if quoted:
+            # The official evaluator's SQL names these unquoted and fails, so the table scores 0 there and here.
+            return {"status": "quoted", "quoted_names": quoted, "would_have": result}
+        return {"status": "ok", **result}
+
+    def _quoted(self, table: str, columns: list[str], order_by) -> list[str]:
+        """Quoted names that make the official query fail. It is SELECT * FROM <task>.<table> ORDER BY <columns>,
+        all unquoted, so only the table name and the ORDER BY columns matter: any other quoted column still comes
+        back and is matched ignoring case. On a warehouse that folds unquoted names to upper case, a name with a
+        lower-case letter can only come from quoting."""
+        fold = self.dest.folds_unquoted_to
+        if fold is None:
+            return []
+        norm = str.upper if fold == "upper" else str.lower
+        wanted = {c.lower() for c in order_by}
+        names = [table] + [c for c in columns if c.lower() in wanted]
+        return [n for n in names if n != norm(n)]

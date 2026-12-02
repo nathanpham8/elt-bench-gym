@@ -2,7 +2,7 @@
 the discontinued-spec rule. Every mutant must be caught by ELT-Bench's comparator. Exits 1 if one survives."""
 import os, sys, pathlib, warnings
 warnings.simplefilter("ignore")
-sys.path[1:1] = [str(pathlib.Path(os.environ.get("ELT_BENCH_DIR", pathlib.Path.home() / "work/ELT-Bench")) / "evaluation"), str(pathlib.Path(__file__).parent)]
+sys.path[1:1] = [str(pathlib.Path(os.environ.get("ELT_BENCH_DIR", pathlib.Path(__file__).resolve().parents[2] / "third_party/ELT-Bench")) / "evaluation"), str(pathlib.Path(__file__).parent)]
 import pandas as pd, eva_stage2
 from wf_common import *
 def go(sql, key):

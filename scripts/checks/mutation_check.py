@@ -3,11 +3,11 @@
 A mutant is caught if it errors or ELT-Bench's comparator (check_corretness after sort_by_keys) says no match.
 Survivors are split: 'identical' (exactly the same rows) or 'tolerated' (rows differ, comparator accepts).
 tie_break mutants also run on 20 shuffled row orders; caught if any order exposes them.
-Exits 1 if a survivor has no written reason. Needs an ELT-Bench clone: ELT_BENCH_DIR (default ~/work/ELT-Bench).
+Exits 1 if a survivor has no written reason. Needs an ELT-Bench clone: ELT_BENCH_DIR (default third_party/ELT-Bench, from scripts/setup/clone_elt_bench.sh).
 """
 import os, sys, pathlib, json, collections, warnings
 warnings.simplefilter("ignore")
-ELT = pathlib.Path(os.environ.get("ELT_BENCH_DIR", pathlib.Path.home() / "work/ELT-Bench"))
+ELT = pathlib.Path(os.environ.get("ELT_BENCH_DIR", pathlib.Path(__file__).resolve().parents[2] / "third_party/ELT-Bench"))
 if os.environ.get("SQLGLOT_DIR"): sys.path.insert(0, os.environ["SQLGLOT_DIR"])
 sys.path[1:1] = [str(ELT / "evaluation"), str(ELT / "evaluation/mutation_testing"), str(pathlib.Path(__file__).parent)]
 import sqlglot, mutate, eva_stage2

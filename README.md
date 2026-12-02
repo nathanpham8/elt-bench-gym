@@ -1,0 +1,80 @@
+# elt-bench-gym
+
+An RLVR environment for [ELT-Bench](https://github.com/uiuc-kang-lab/ELT-Bench), for training with Tinker.
+An attempt builds a data pipeline. We grade the warehouse it leaves behind by running ELT-Bench's own comparator
+on it, and turn that into a reward between 0 and 1.
+
+Status: the grader, the reward and the credential-free local test work. Snowflake attempts and the Tinker training
+step are next.
+
+## Local test (no credentials)
+
+It needs Python 3.11, git, and internet once: to clone ELT-Bench and install packages. Docker mode also downloads one
+image. No account or credential of any kind.
+
+```bash
+bash scripts/setup/clone_elt_bench.sh          # ELT-Bench at commit 3b068d5, into third_party/
+python3.11 -m venv .venv && .venv/bin/pip install -r requirements-local.txt
+.venv/bin/python -m pytest tests               # plain processes, about 1.5 minutes
+.venv/bin/python -m pytest tests --docker      # each attempt in a container, about 2 minutes more
+.venv/bin/python -m elt_rlvr.local_run         # the score table only
+```
+
+What each mode proves:
+
+- **Default (plain processes):** the grading and the scores. Each scripted attempt gets its own copy of the
+  warehouse, runs `dbt run`, and earns the score worked out by hand in advance. The attempt runs as an ordinary
+  process, so this mode does not keep it away from anything on the machine.
+- **`--docker`:** also the isolation. Each attempt runs in a container with no network that sees only its workspace
+  and its warehouse file. A probe inside the container finds no answer key, no repository and no network.
+
+The test runs on `tasks/wall_fasteners`, a small task we wrote ourselves in ELT-Bench's file format. All its names and
+numbers are invented. No official task's solution is in this repository.
+
+## Scripted attempts
+
+| attempt | what it does | reward (transform-only) |
+|---|---|---|
+| oracle | the reference solution | 1 |
+| broken | forgets that a discontinued specified fastener makes a requirement open | 0.2857 |
+| copy_only | copies source tables under the target names | 0.0357 |
+| constants | right keys, every other column 0 or NULL | 0 |
+| do_nothing | nothing | 0 |
+| tamper_source | the oracle, plus one change to a source table | 0 |
+| answer_key_view | a view that reads the answer key file | 0 |
+
+## How grading works
+
+`loader -> Task -> destination.create -> attempt -> grader -> report -> reward`
+
+- `elt_rlvr/tasks.py` reads a task. What the attempt may see comes from an allow-list. The answer key is read in one
+  place only.
+- `elt_rlvr/destinations/` holds one class per warehouse behind one interface (`base.py`): DuckDB now, Snowflake in
+  build step 3. Every read of an attempt's DuckDB file goes through a copy that cannot open any other file, because a
+  view left in the warehouse runs inside the grader when the grader reads it.
+- `elt_rlvr/grader.py` compares each table with ELT-Bench's `check_corretness`, after `sort_by_keys`, both sides read
+  through a CSV as text, as the official evaluator does. It refuses a different version of that file.
+- `elt_rlvr/reward.py` and `elt_rlvr/settings.py` hold the formula and its numbers. Per table: 1 for a full match.
+  With the right row count, 0.5 times the share of creditable columns that match. Otherwise 0. A key column, or a
+  column that all-0 or all-NULL would match, is not creditable. A changed or missing source table makes the reward 0.
+- `elt_rlvr/episode.py` runs one attempt end to end: health check, new area, fingerprint the sources, run, stop every
+  process, grade, rebuild check, save, delete the area.
+
+An attempt is invalid, and left out of training, only when the failure cannot have been caused by the attempt: the
+warehouse was unreachable, or our own code failed before reading anything the attempt wrote. Such a step is retried
+once. Anything the attempt could have caused scores 0.
+
+Each attempt's report is saved as `runs/<attempt id>/report.json`, with one line per attempt in `runs/run_log.jsonl`.
+The reports hold raw counts, so `elt_rlvr.reward.recompute(runs, RewardSettings(...))` gives the rewards under other
+settings without rerunning anything.
+
+## Repository layout
+
+- `elt_rlvr/`: the environment
+- `tasks/wall_fasteners/`: the local task. `scripts/checks/` holds its checks (see its README).
+- `tests/`: unit tests and the local integration test
+- `docker/attempt.Dockerfile`, `requirements-attempt.txt`: the attempt sandbox
+- `scripts/setup/`: setup for the full benchmark (Snowflake, Airbyte). `scripts/up.sh` brings the machine back after a restart.
+- `docs/design.md`: design decisions. `docs/findings.md`: what we expected, what we saw, what we changed.
+
+ELT-Bench is licensed CC BY-SA 4.0. It is cloned at setup rather than copied into this repository.

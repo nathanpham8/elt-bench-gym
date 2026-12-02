@@ -13,8 +13,8 @@ Checks, from the repo root, with an environment built from scripts/checks/requir
 
     python scripts/checks/build_expected.py      # rewrite grader/gt_duckdb from the solution
     python scripts/checks/independent_check.py   # recompute the outputs in plain Python and compare
-    python scripts/checks/mutation_check.py      # every mutant, every survivor (needs an ELT-Bench clone)
-    python scripts/checks/rule_check.py          # the /100 conversion and the discontinued-spec rule (needs the clone)
+    python scripts/checks/mutation_check.py      # every mutant, every survivor (needs the ELT-Bench clone: bash scripts/setup/clone_elt_bench.sh)
+    python scripts/checks/rule_check.py          # the /100 conversion and the discontinued-spec rule (needs the same clone)
 
 Mutation counts depend on the sqlglot version. They refer to sqlglot 27.29.0 (pinned): 73 of 79 mutants caught, 6 survivors, all equivalent, with reasons in mutation_survivors.json. sqlglot 28 renamed an internal field, so later versions skip the join keys of the FROM table: with 30.35.0 there are 71 mutants, 65 caught, 6 survivors.
 The two mutants that drop the last tie-break key are caught only in some row orders (4 to 12 of 21 across runs).

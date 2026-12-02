@@ -1,0 +1,5 @@
+# Everything the credential-free local test needs (Python 3.11).
+-r scripts/checks/requirements.txt
+dbt-core==1.12.7
+dbt-duckdb==1.11.1
+pytest>=8.0.0
