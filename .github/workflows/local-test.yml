@@ -1,0 +1,15 @@
+# Run the credential-free local test (plain-process mode) on every push. Needs no secrets.
+name: local-test
+on: [push]
+jobs:
+  local-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: bash scripts/setup/clone_elt_bench.sh
+      - run: pip install -r requirements-local.txt
+      - run: python -m pytest -q tests
