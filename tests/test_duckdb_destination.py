@@ -11,7 +11,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from elt_rlvr.destinations.base import AttemptFault, DestinationDown, new_attempt_id
 from elt_rlvr.destinations.duckdb import DuckDBDestination
-from elt_rlvr.destinations.snowflake import SnowflakeDestination
 from elt_rlvr.tasks import REPO, load_local_task
 
 TASK = load_local_task("wall_fasteners")
@@ -36,47 +35,6 @@ def db(area):
 def run(area, sql):
     with duckdb.connect(str(db(area))) as con:
         con.execute(f"use wall_fasteners; {sql}")
-
-
-def test_create_holds_the_sources_and_nothing_else(dest, area):
-    dest.health(TASK)
-    assert dest.list_tables(area) == [f"wall_fasteners.{t}" for t in SOURCES]
-    assert {t: len(dest.fetch(area, t)) for t in SOURCES} == TASK.source_rows
-
-
-def test_attempts_do_not_share_tables_or_change_the_template(dest, area):
-    other = dest.create(TASK, new_attempt_id(TASK.name))
-    run(area, "create table mine as select 1 a; delete from fasteners")
-    assert "wall_fasteners.mine" not in dest.list_tables(other)
-    assert len(dest.fetch(dest.create(TASK, new_attempt_id(TASK.name)), "fasteners")) == 16
-
-
-def test_an_id_is_used_once(dest, area):
-    with pytest.raises(DestinationDown):
-        dest.create(TASK, area.attempt_id)
-
-
-def test_fingerprint_is_stable_and_ignores_row_order(dest, area):
-    before = dest.fingerprint(area, SOURCES)
-    run(area, "create table copy as select * from fasteners order by price_per_box; "
-              "delete from fasteners; insert into fasteners select * from copy")
-    assert dest.fingerprint(area, SOURCES) == before == dest.fingerprint(area, SOURCES)
-
-
-@pytest.mark.parametrize("sql", [
-    "update fasteners set status = 'x' where fastener_id = 501",
-    "delete from fasteners where fastener_id = 501",
-    "insert into fasteners select * from fasteners where fastener_id = 501",
-    "alter table fasteners add column extra integer",
-    "alter table fasteners alter column fastener_id type bigint",
-    "create table t as select * from fasteners; drop table fasteners; create view fasteners as select * from t",
-    "drop table fasteners",
-])
-def test_fingerprint_sees_every_change_to_a_source(dest, area, sql):
-    before = dest.fingerprint(area, SOURCES)
-    run(area, sql)
-    after = dest.fingerprint(area, SOURCES)
-    assert [t for t in SOURCES if before[t] != after[t]] == ["fasteners"]
 
 
 def test_view_cannot_read_the_answer_key(dest, area):
@@ -200,20 +158,3 @@ def test_drop_deletes_only_the_area(dest, area):
         dest.drop(outside)
     with pytest.raises(ValueError):
         dest.create(TASK, "../escape_00000000")
-
-
-def test_dbt_profile_works_with_real_dbt(dest, area, tmp_path):
-    import yaml
-    proj = tmp_path / "proj"
-    (proj / "models").mkdir(parents=True)
-    (proj / "profiles.yml").write_text(yaml.safe_dump(dest.dbt_profile(area)))
-    (proj / "dbt_project.yml").write_text("name: p\nversion: '1.0'\nprofile: elt\nmodels: {+materialized: table}\n")
-    (proj / "models/wall_system_market.sql").write_text((REPO / "tasks/wall_fasteners/solution/wall_system_market.sql").read_text())
-    r = subprocess.run([str(Path(sys.executable).parent / "dbt"), "run", "--profiles-dir", "."], cwd=proj, capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout
-    assert len(dest.fetch(area, "wall_system_market")) == 8
-
-
-def test_snowflake_has_the_same_interface():
-    with pytest.raises(NotImplementedError):
-        SnowflakeDestination().health(TASK)

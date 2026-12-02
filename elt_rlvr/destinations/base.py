@@ -48,6 +48,11 @@ class Destination(ABC):
     def create(self, task: Task, attempt_id: str) -> Area:
         """Make a new area holding the task's source tables and nothing else."""
 
+    def seal(self, area: Area) -> dict:
+        """End the attempt's ability to write, before grading. Returns the audit (raw counts, never used by the
+        reward), or {}. Default: nothing to end, since the attempt's processes are already stopped."""
+        return {}
+
     @abstractmethod
     def fetch(self, area: Area, table: str) -> pd.DataFrame:
         """All rows of one table, as the warehouse returns them. AttemptFault if it cannot be read."""

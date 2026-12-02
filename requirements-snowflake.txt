@@ -1,0 +1,4 @@
+# Credentialed tests and Snowflake attempts (build step 3). Same versions as the official evaluation run.
+-r requirements-local.txt
+snowflake-connector-python==5.2.0
+dbt-snowflake==1.12.5

@@ -156,3 +156,78 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
   back and is matched ignoring case. The ORDER BY columns differ from the sort keys in 12 of 202 queries.
 - Changed: the grader flags and zeroes a table only when its name or an ORDER BY column was quoted, read from each
   task's own evaluation query. Untested on Snowflake itself until step 3.
+
+### ELT_HAND closed to the agent role (2026-12-02)
+- Expected (Dec 1 finding): the agent role could read the solved tables in ELT_HAND.
+- Changed: ownership of both ELT_HAND schemas and all 9 tables moved to SYSADMIN with current grants revoked, and
+  the agent role's usage and create-schema grants on the database revoked. AIRBYTE_ROLE now holds only warehouse
+  usage. With the agent's own token, ELT_HAND no longer appears in SHOW DATABASES, and both solved tables fail with
+  "does not exist or not authorized". The grader still reads the reference (4, 8 and 25 rows).
+- Saw also: every role can read Snowflake's own SNOWFLAKE_SAMPLE_DATA and SNOWFLAKE_LEARNING_DB, through PUBLIC.
+  They hold nothing of ours.
+- Template for transform-only attempts: ELT_TPL_HUMAN_RESOURCES, a zero-copy clone of ELT_HAND reduced to the three
+  source tables (row counts match table.json), owned by SYSADMIN.
+
+### Per-attempt tokens: the grader cannot issue them (2026-12-02)
+- Expected (D1): the grader, through a provisioning role, creates a role per attempt and adds a token for AIRBYTE_USER
+  restricted to it.
+- Saw: Snowflake refuses with 099421 "The specified role restriction ... does not match the session role SYSADMIN".
+  The grader logs in with a token restricted to SYSADMIN, and such a session cannot switch to another role either
+  (003107, also for USE SECONDARY ROLES ALL), even one granted to SYSADMIN. So it can neither issue attempt tokens
+  nor read as the attempt's role (D3).
+- Saw also, with the agent's own token: it cannot add or remove tokens on its own user (003001), but it can list
+  their names. Query history works on Standard edition through INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER: the grader
+  sees the agent user's queries, denied ones included with role and error code (2003, 3001), within a minute.
+  Snowflake hides the text of failed queries (<redacted>), so denied queries are countable but not attributable to
+  a location.
+- Bug found and fixed: a failed create left a database and a role behind, because seal treated "token not found" as
+  an error and stopped the cleanup. drop now runs every step even if one fails; a later run left nothing.
+- Resolved the same day, see the next entry.
+
+### The cookbook skips the reward function on context overflow (2026-12-02)
+- Saw: tinker_cookbook's EnvFromMessageEnv returns a flat context_overflow_reward (-0.1) without calling reward_fn,
+  when the next prompt would exceed the context, and also when one turn stops at its token cap ("length").
+  The state reached is then never graded and the area never cleaned up by our code.
+- Consequence for step 3: the attempt loop must end the episode itself before the cookbook's limit, so grading
+  always runs; the cookbook's limit stays as a backstop. Our own penalty is settings.overflow_penalty, and reports
+  carry a context_overflow flag so it can be rescored at 0.
+
+### ELT-Bench-Verified is not in our clone (2026-12-02)
+- Pull request 18 on uiuc-kang-lab/ELT-Bench ("ELT-Bench-Verified", arXiv 2603.29399) is open and unmerged. It
+  targets the older branch eltbench_old, and GitHub reports it diverged from 3b068d5 (ahead 3, behind 40), so none
+  of its commits are in our clone. 3b068d5 has its own refined comparator (typed numeric tolerance, NULL handling,
+  order-independent sort by keys). Not checked: whether the 30 ground-truth columns that pull request removes are
+  still in the ground truth we downloaded.
+
+### Per-attempt tokens work through a key-pair grader login (2026-12-02)
+- Test first: a role granted to AIRBYTE_USER and to ELT_PROVISIONER (beneath SYSADMIN) gave the same
+  error, 099421 "... does not match the session role SYSADMIN". The rule is real: a role-restricted token can only
+  be issued from a session running as that role.
+- Changed (option A): ELT_GRADER also logs in with a key pair (private key in .secrets/, owner-only, gitignored,
+  never printed; public key registered by ACCOUNTADMIN). A key-pair session is not role-restricted, so the grader
+  switches to the attempt's role to issue its token, and reads as that role (D3). Issuing works without secondary
+  roles, so they stay off. The grader still holds only SYSADMIN.
+- Seal: a session opened with the attempt's token before seal could not create, insert or drop afterwards; Snowflake
+  reported the session no longer exists. Removing the token ends sessions opened with it, so seal needed nothing more.
+- Isolation with two live attempts: A's token cannot switch to B's role, cannot add a token with any restriction or
+  remove B's, and cannot see or read B's database, the template or ELT_HAND.
+- Grant check: INFORMATION_SCHEMA.OBJECT_PRIVILEGES in one database also lists grants on other databases (empty
+  object name), so another attempt's setup was first counted as new grants (3 instead of 1). Restricted to the
+  attempt's own database.
+- Cheat-attempt log on an honest oracle attempt (human_resources, transform-only): reward 1, rebuild the same,
+  0 denied queries, 0 grants to other roles, 0 transcript hits. Timing: setup 19 s, attempt 19 s, grade 8 s,
+  rebuild 44 s.
+- Startup sweep and the 15-token cap check are in place. All tests, local and Snowflake: 103 passed, 1 skipped
+  (the Docker probe), nothing left in Snowflake afterwards.
+
+### Columns ELT-Bench-Verified removes, in our ground truth (2026-12-02, read only)
+- Source: pull request 18, reproducibility_artifacts/categorization.md, section "Unknown Calculation", 30 columns.
+  The pull request says it removes 30 columns "where values could not be reliably derived"; this section is the only
+  list of 30 with that description, so it is taken as the removed list (inferred, not stated as such).
+- All 30 are in our downloaded ground truth (one is spelled LONEST in their list, LONGEST in ours), across 24 tasks:
+  superstore 4; amplitude, college_completion and movies_4 2 each; airline, address, beer_factory,
+  california_schools, codebase_community, coinmarketcap, cs_semester, disney, donor, european_football_2,
+  food_inspection, formula_1, github, law_episode, menu, mondial_geo, movielens, student_loan, talkingdata and
+  university 1 each. human_resources: none. One is a key-like column (superstore products.PRODUCT_ID).
+- Not checked: values the pull request changes rather than removes (for example duplicate rows), since its corrected
+  ground truth is a separate Google Drive download, not in the pull request's files.

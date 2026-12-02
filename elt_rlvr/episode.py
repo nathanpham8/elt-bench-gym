@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from elt_rlvr.audit import transcript_counts
 from elt_rlvr.destinations.base import Area, Destination, DestinationDown, new_attempt_id
 from elt_rlvr.grader import Grader, GradingInvalid
 from elt_rlvr.reward import reward, transform_score
@@ -60,6 +61,12 @@ def run_attempt(task: Task, dest: Destination, sandbox, act: Act, *, mode: str =
         outcome = act(area, sandbox)
     finally:
         sandbox.stop(area)
+    try:
+        audit = _twice(lambda: dest.seal(area))  # nothing the attempt started may still write while we grade
+    except DestinationDown as e:
+        dest.drop(area)
+        return _finish({"attempt_id": area.attempt_id, "task": task.name, "destination": dest.name, "mode": mode,
+                        "status": "invalid", "invalid_reason": f"seal: {e}"}, settings, log, area.run_dir)
     times["attempt"] = time.time() - t0
 
     t0 = time.time()
@@ -76,6 +83,9 @@ def run_attempt(task: Task, dest: Destination, sandbox, act: Act, *, mode: str =
         report["rebuild"] = _rebuild(task, dest, sandbox, grader, sandbox.workspace(area) / outcome["project"],
                                      outcome["project"], report, mode)
         times["rebuild"] = time.time() - t0
+    report["audit"] = {**(audit or {}),  # cheat-attempt log: raw counts, never used by the reward
+                       "transcript": transcript_counts(outcome.get("commands", []), area.database)}
+    report["context_overflow"] = outcome.get("stop_reason") == "context_overflow"  # rescore with overflow_penalty=0
     report["seconds"] = {k: round(v, 3) for k, v in times.items()}
     dest.drop(area)
     return _finish(report, settings, log, area.run_dir)
@@ -95,6 +105,7 @@ def _rebuild(task, dest, sandbox, grader, project: Path, rel: str, first: dict, 
             json.dumps(dest.dbt_profile(area, sandbox.inside)))
         code, out = sandbox.run(area, ["dbt", "run", "--profiles-dir", "."], cwd=rel)
         sandbox.stop(area)
+        dest.seal(area)
         again = _twice(lambda: grader.grade(task, area, before, mode=mode))
     except (DestinationDown, GradingInvalid) as e:
         return {"status": "not run", "reason": str(e)}

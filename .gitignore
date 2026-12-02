@@ -231,3 +231,6 @@ ground_truth/
 # local test
 third_party/
 runs/
+
+# private keys (never committed)
+.secrets/

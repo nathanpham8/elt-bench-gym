@@ -70,12 +70,68 @@ def _csv_round_trip(df: pd.DataFrame, path: Path) -> pd.DataFrame:
     return pd.read_csv(path, dtype=str, keep_default_na=True)
 
 
+def _cells_matched(gold: pd.Series, out: pd.Series) -> int:
+    """How many cells of one column match, by the same rules check_corretness applies to the whole column ("typed"):
+    numbers within its tolerance (exact for integer columns, last shared decimal place otherwise), text equal
+    ignoring case and surrounding spaces, NULL only with NULL. Built from its own helpers; the caller checks that a
+    full count agrees with its verdict for the column."""
+    ev = official()
+    gold, out = gold.reset_index(drop=True), out.reset_index(drop=True)
+    n1, n2 = ev._to_numeric_if_possible(gold), ev._to_numeric_if_possible(out)
+    if pd.api.types.is_numeric_dtype(n1) and pd.api.types.is_numeric_dtype(n2):
+        a, b = n1.to_numpy(dtype=float), n2.to_numpy(dtype=float)
+        nan_a, nan_b = np.isnan(a), np.isnan(b)
+        with np.errstate(invalid="ignore"):
+            diff = np.abs(a - b)
+            close = np.isclose(a, b, rtol=1e-2, atol=1e-9)
+            if ev._column_decimals(gold) == 0:
+                fine = (diff <= 1e-9 + 1e-9 * np.abs(b)) & (diff < 0.5)
+                gs, os_ = gold.astype(str).str.strip().to_numpy(), out.astype(str).str.strip().to_numpy()
+                for i in np.where(~nan_a & ~nan_b & ((np.abs(a) >= 2 ** 53) | (np.abs(b) >= 2 ** 53)))[0]:
+                    if ev._INT_LITERAL.fullmatch(gs[i]) and ev._INT_LITERAL.fullmatch(os_[i]):
+                        fine[i] = ev.Decimal(gs[i]) == ev.Decimal(os_[i])
+                    elif ev._INT_LITERAL.fullmatch(gs[i]):
+                        fine[i] = a[i] == b[i]
+            else:
+                places = max(min(ev._column_decimals(gold), ev._column_decimals(out)), 1)
+                fine = diff <= 10.0 ** -places * 1.000001 + 1e-9 + 1e-9 * np.abs(b)
+        return int(np.sum((nan_a & nan_b) | (~nan_a & ~nan_b & close & fine)))
+    hits = 0
+    for x, y in zip(gold, out):
+        if pd.isna(x) or pd.isna(y):
+            hits += pd.isna(x) and pd.isna(y)
+        elif isinstance(x, str) and isinstance(y, str):
+            hits += x.strip().lower() == y.strip().lower()
+        else:
+            hits += x == y
+    return int(hits)
+
+
 def _compare(gold: pd.DataFrame, got: pd.DataFrame, keys: list[str], creditable: list[str]) -> dict:
     ev = official()
-    res = ev.check_corretness(gold, ev.sort_by_keys(got, keys))
-    return {"rows_expected": len(gold), "rows_got": len(got), "match": bool(res["match"]),
-            "matched": res["matched"], "unmatched": res["unmatched"], "missed": res["missed"],
-            "creditable": len(creditable), "creditable_matched": len([c for c in res["matched"] if c in creditable])}
+    got = ev.sort_by_keys(got, keys)
+    res = ev.check_corretness(gold, got)
+    # Raw counts for a finer reward later: per column, matching cells (None if the row counts differ, since rows
+    # cannot be paired) and how often the most common expected value occurs (what one constant guess could match).
+    actual = {c.lower(): c for c in got.columns}
+    columns, disagree = {}, []
+    for c in gold.columns:
+        cells = None
+        if len(got) == len(gold) and c.lower() in actual:
+            cells = _cells_matched(gold[c], got[actual[c.lower()]])
+            if (cells == len(gold)) != (c in res["matched"]):
+                disagree.append(c)
+        elif len(got) == len(gold):
+            cells = 0
+        mode = int(gold[c].value_counts(dropna=False).max()) if len(gold) else 0
+        columns[c] = {"cells_matched": cells, "gold_mode_count": mode}
+    out = {"rows_expected": len(gold), "rows_got": len(got), "match": bool(res["match"]),
+           "matched": res["matched"], "unmatched": res["unmatched"], "missed": res["missed"],
+           "creditable": len(creditable), "creditable_matched": len([c for c in res["matched"] if c in creditable]),
+           "columns": columns}
+    if disagree:
+        out["cell_count_disagrees"] = disagree  # the official column verdict decides the reward; this is a flag
+    return out
 
 
 class Grader:

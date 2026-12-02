@@ -38,7 +38,7 @@ def reward(report: dict, s: RewardSettings = DEFAULT) -> float | None:
         value = s.load_weight * report["load"] + s.transform_weight * transform
     else:
         raise ValueError(f"unknown mode {report['mode']}")
-    if report.get("stop_reason") == "context_overflow":
+    if report.get("context_overflow") or report.get("stop_reason") == "context_overflow":
         value -= s.overflow_penalty
     return value
 

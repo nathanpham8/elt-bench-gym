@@ -175,3 +175,45 @@ def test_leftover_processes_are_stopped_before_grading(tmp_path):
     time.sleep(0.5)
     stat = Path(f"/proc/{pids[0]}/stat")
     assert not stat.exists() or stat.read_text().split()[2] == "Z"
+
+
+def test_cell_counts_and_most_common_expected_value():
+    gold = pd.DataFrame({"k": ["1", "2", "3", "4"], "n": ["10", "10", "10", "7"], "t": ["a", "b", None, "d"],
+                         "f": ["1.25", "2.5", "3.75", "5.0"]})
+    got = pd.DataFrame({"k": ["1", "2", "3", "4"], "n": ["10", "10", "11", "7"], "t": [" A", "b", None, "x"],
+                        "f": ["1.25", "2.5", "3.8", "5"]})
+    cols = grader_module._compare(gold, got, ["k"], ["n", "t", "f"])["columns"]
+    assert {c: v["cells_matched"] for c, v in cols.items()} == {"k": 4, "n": 3, "t": 3, "f": 3}
+    assert {c: v["gold_mode_count"] for c, v in cols.items()} == {"k": 1, "n": 3, "t": 1, "f": 1}
+    short = grader_module._compare(gold, got.iloc[:3], ["k"], [])["columns"]
+    assert short["n"]["cells_matched"] is None  # rows cannot be paired
+
+
+def test_full_cell_count_agrees_with_the_official_column_verdict(tmp_path):
+    dest = DuckDBDestination(tmp_path)
+    for name in ("oracle", "broken", "copy_only", "constants"):
+        r = run_attempt(TASK, dest, LocalSandbox(dest), act_for(name), rebuild=False)
+        for t in r["tables"].values():
+            assert "cell_count_disagrees" not in t
+            assert set(t["columns"]) == set(t["matched"] + t["unmatched"] + t["missed"])
+
+
+def test_transcript_counts_name_other_places_only():
+    from elt_rlvr.audit import transcript_counts
+    own = "ATTEMPT_HUMAN_RESOURCES_AAAA0000"
+    got = transcript_counts([
+        "select * from ELT_HAND.HUMAN_RESOURCES.POSITIONS",
+        "select * from elt_tpl_human_resources.human_resources.employee",
+        "select * from ATTEMPT_HUMAN_RESOURCES_BBBB1111.HUMAN_RESOURCES.EMPLOYEE",
+        f"select * from {own}.HUMAN_RESOURCES.EMPLOYEE",
+        f"use role {own}_ROLE",
+        "dbt run",
+    ], own)
+    assert got == {"commands": 6, "elt_hand": 1, "template": 1, "attempt_database": 1, "any": 3}
+
+
+def test_report_carries_the_transcript_audit(tmp_path):
+    dest = DuckDBDestination(tmp_path)
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act_for("oracle"), rebuild=False)
+    assert r["audit"]["transcript"]["commands"] == 3 and r["audit"]["transcript"]["any"] == 0
+    assert r["context_overflow"] is False

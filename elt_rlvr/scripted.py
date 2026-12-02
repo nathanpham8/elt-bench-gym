@@ -74,6 +74,7 @@ def act_for(name: str):
             (proj / "models" / f"{model}.sql").write_text(sql)
         code, out = sandbox.run(area, ["dbt", "run", "--profiles-dir", "."], cwd="project")
         (area.run_dir / "attempt_output.txt").write_text(out)
-        return {"stop_reason": "submit", "project": "project", "dbt_exit": code}
+        commands = [*spec["models"].values(), *spec.get("on-run-end", []), "dbt run --profiles-dir ."]
+        return {"stop_reason": "submit", "project": "project", "dbt_exit": code, "commands": commands}
 
     return act

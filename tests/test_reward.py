@@ -54,3 +54,13 @@ def test_recompute_under_other_settings(tmp_path):
     (tmp_path / "a_0").mkdir()
     (tmp_path / "a_0/report.json").write_text(json.dumps(rep([t(cm=7)])))
     assert recompute(tmp_path, RewardSettings(partial_factor=0.25)) == {"a_0": 0.25}
+
+
+def test_audit_never_changes_the_reward_and_overflow_can_be_rescored_at_zero():
+    r = rep([t(match=True), t(cm=3)])
+    base = reward(r)
+    r["audit"] = {"grants_to_other_roles": 5, "queries": {"denied": 40, "total": 90}}
+    assert reward(r) == base
+    r["context_overflow"] = True
+    assert reward(r) == pytest.approx(base - 0.1)
+    assert reward(r, RewardSettings(overflow_penalty=0.0)) == base
