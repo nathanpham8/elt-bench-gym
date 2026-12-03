@@ -66,3 +66,21 @@ Model attempts (built 2026-12-03)
 - scripts/run_rollout.py runs one attempt; --dry-run prints the exact prompt and its token count without sampling.
 - Environments: requirements-local.txt (credential-free test), requirements-snowflake.txt (credentialed tests),
   requirements-tinker.txt (model attempts; adds Tinker, the cookbook at a fixed commit and CPU torch).
+
+Full mode (built 2026-12-03)
+- elt_rlvr/full.py: prepare (own Airbyte workspace, read-only Postgres login, before pictures), settle (D7), evaluate
+  (load score and gates), cleanup. elt_rlvr/airbyte.py: the API client and the two rules on plain data (which
+  sources count as listed; which streams a job accounts for). elt_rlvr/sources.py: logins, fingerprints, restore.
+- Order at the end of an attempt: stop the container, let its syncs finish (up to 10 minutes), remove its token,
+  grade the transformation, compute the load score and the gates, rebuild check, delete its Airbyte resources and
+  source login, drop its database.
+- The rebuild check in full mode runs on a transform-only area cloned from the template, and only when every source
+  table was loaded identically; otherwise a different result would say nothing about the dbt project.
+- Reports also record, never scored: whether submit was called, turns used, and the first turn after which each
+  target table was fully correct (one cheap fingerprint query per target table after each turn; a full comparison
+  only when a table changed).
+- Bypass gate (settings.bypass_gate, on by default): a source table present without Airbyte's columns and without
+  any sync of the attempt zeroes the attempt. reward.gated() decides gates from the evidence in the report, so a
+  saved attempt can be rescored with this gate off. Airbyte errors and missing sync records make an attempt invalid.
+- The loop looks at Airbyte after every turn and remembers the attempt's resources and jobs; reports record the
+  turn of the first succeeded sync.

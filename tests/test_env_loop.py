@@ -101,12 +101,17 @@ def test_oracle_through_the_loop_scores_one(renderer, tmp_path):
     assert transcript[0]["role"] == "system" and "bash" in transcript[0]["content"]
     assert report["audit"]["transcript"]["commands"] == 6  # 2 bash commands and 4 files
     assert policy.prompts == sorted(policy.prompts)  # the prompt only grows: earlier turns are never edited
+    # recorded, never scored: submit was called, and both tables were first correct after the dbt run in turn 3
+    assert report["submitted"] is True and report["turns"] == 4
+    assert report["built"]["first_correct_turn"] == {"wall_system_market": 3, "fastener_type_opportunity": 3}
+    assert report["built"]["last_table_first_correct_turn"] == 3 and report["built"]["progress_errors"] == 0
 
 
 def test_no_tool_call_ends_and_is_graded(renderer, tmp_path):
     attempt, _ = start(tmp_path)
     report, *_ = run(attempt, renderer, ["I am done." + END])
     assert (report["status"], report["reward"], report["stop_reason"]) == ("graded", 0, "no_tool_call") and gone(attempt)
+    assert report["submitted"] is False and report["built"]["last_table_first_correct_turn"] is None
 
 
 def test_turn_cap_ends_and_is_graded(renderer, tmp_path):

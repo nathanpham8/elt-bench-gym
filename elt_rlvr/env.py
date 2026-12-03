@@ -101,7 +101,7 @@ class EltMessageEnv(AgentToolMessageEnv):
         (run_dir / "transcript.json").write_text(json.dumps(self.history, default=_json, indent=1))
         outcome = {"stop_reason": self.stop_reason, "commands": list(self.elt_tools.commands),
                    "turns": self._turn_count, "tokens": {"peak_prompt": self.peak_tokens},
-                   "reply_errors": dict(self.reply_errors)}
+                   "reply_errors": dict(self.reply_errors), "submitted": self.elt_tools.submitted}
         report = await asyncio.to_thread(self.attempt.finish, outcome)
         if report["status"] != "graded":
             raise InvalidAttempt(report)
@@ -146,6 +146,8 @@ class EltMessageEnv(AgentToolMessageEnv):
         for tc in unparsed:  # valid calls ran; say plainly which did not
             self._error_result(prompts.REPLY_ERRORS["malformed_beside_valid"].format(reason=tc.error))
             self.reply_errors["malformed_beside_valid"] += 1
+        if self.result is None:  # still running: note which target tables are correct after this turn
+            await asyncio.to_thread(self.attempt.progress, self._turn_count)
         if step.episode_done:
             # ended there. If it somehow skipped the grader, grade now.
             return step if self.result is not None else await self._end("parse_error", step)
@@ -238,6 +240,9 @@ class EltEnvGroupBuilder(types.EnvGroupBuilder):
     def __init__(self, task_name: str, group_size: int, *, kind: str = "snowflake", mode: str = "transform_only",
                  model_name: str = MODEL, renderer_name: str = RENDERER, limits: Limits = Limits(),
                  runs: str = str(REPO / "runs"), rebuild: bool = True):
+        if mode == "full" and group_size > 1:
+            # full mode tells an attempt's Airbyte resources apart by "new since the snapshot": one attempt at a time
+            raise NotImplementedError("full-mode attempts run one at a time for now")
         self.task_name, self.group_size, self.kind, self.mode = task_name, group_size, kind, mode
         self.model_name, self.renderer_name, self.limits = model_name, renderer_name, limits
         self.runs, self.rebuild = runs, rebuild

@@ -76,8 +76,7 @@ async def main() -> int:
     tokenizer = tokenizer_utils.get_tokenizer(MODEL)
     renderer = get_renderer(RENDERER, tokenizer)
     task, dest, sandbox = backend(args.backend, args.task, args.mode, args.runs)
-    attempt = Attempt(task, dest, sandbox, mode=args.mode, allow_ungraded=args.dry_run,
-                      log=None if args.dry_run else args.runs / "run_log.jsonl")
+    attempt = Attempt(task, dest, sandbox, mode=args.mode, log=None if args.dry_run else args.runs / "run_log.jsonl")
     if not attempt.start():
         print("INVALID before the first turn:", attempt.report["invalid_reason"])
         return 2
@@ -110,9 +109,9 @@ async def main() -> int:
                 usage["per_turn"][turn]["tool_output"] = usage["per_turn"][turn].get("tool_output", 0) + tokens
         if attempt.area is not None:
             (attempt.area.run_dir / "usage.json").write_text(json.dumps(usage, indent=1))
-        print(json.dumps({k: report.get(k) for k in ("attempt_id", "status", "reward", "transform", "load", "gated",
-                                                      "stop_reason", "turns", "reply_errors", "flags", "seconds")},
-                         indent=1, default=str))
+        print(json.dumps({k: report.get(k) for k in (
+            "attempt_id", "status", "invalid_reason", "mode", "reward", "load", "transform", "gated", "gate", "stop_reason",
+            "submitted", "turns", "built", "reply_errors", "context_overflow", "flags", "seconds")}, indent=1, default=str))
         print(json.dumps({k: v for k, v in usage.items() if k != "per_turn"}, indent=1))
         print("turn  context  cached  reply  tool_output")
         for n, t in enumerate(usage["per_turn"], 1):

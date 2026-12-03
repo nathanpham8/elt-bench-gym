@@ -152,11 +152,16 @@ class Grader:
         # only DestinationDown (warehouse unreachable) makes the attempt invalid.
         report = {"attempt_id": area.attempt_id, "task": task.name, "destination": self.dest.name, "mode": mode,
                   "status": "graded", "stop_reason": stop_reason, "flags": [], "load": None, "tables": {}}
-        after = self.dest.fingerprint(area, sources)
-        changed = [t for t in sources if after.get(t) != before.get(t)]
-        report["gate"] = {"sources_changed": [t for t in changed if after.get(t) != "missing"],
-                          "sources_missing": [t for t in changed if after.get(t) == "missing"]}
-        report["gated"] = bool(changed)
+        if mode == "full":
+            # the area started empty: loading the sources was the attempt's job. Its gates and its load score come
+            # from elt_rlvr/full.py, which adds them to this report.
+            report["gate"], report["gated"] = {}, False
+        else:
+            after = self.dest.fingerprint(area, sources)
+            changed = [t for t in sources if after.get(t) != before.get(t)]
+            report["gate"] = {"sources_changed": [t for t in changed if after.get(t) != "missing"],
+                              "sources_missing": [t for t in changed if after.get(t) == "missing"]}
+            report["gated"] = bool(changed)
         try:
             everything = self.dest.list_tables(area)
         except AttemptFault as e:
@@ -164,8 +169,11 @@ class Grader:
             report["flags"].append(f"cannot list tables: {e}")
         present = {t.split(".", 1)[1]: t for t in everything if t.split(".")[0].lower() == task.name.lower()}
         expected_names = {n.lower() for n in [*sources, *task.models]}
-        report["extra_tables"] = sorted(t for t in everything
-                                        if t.split(".")[0].lower() != task.name.lower() or t.split(".", 1)[1].lower() not in expected_names)
+        internal = [t for t in everything if t.split(".")[0].lower() == "airbyte_internal"]  # Airbyte's own raw tables
+        report["extra_tables"] = sorted(t for t in everything if t not in internal and (
+            t.split(".")[0].lower() != task.name.lower() or t.split(".", 1)[1].lower() not in expected_names))
+        if internal:
+            report["airbyte_internal_tables"] = len(internal)
 
         for m in task.models:
             report["tables"][m] = self._table(task, area, m, key[m], present)
@@ -173,6 +181,33 @@ class Grader:
             report["flags"].append("quoted_names")
         report["grade_seconds"] = round(time.time() - start, 3)
         return report
+
+    def progress(self, task: Task, area: Area, seen: dict) -> dict[str, bool]:
+        """Which target tables are fully correct right now. Called after a turn, while the attempt is still running:
+        nothing is saved and nothing is scored. A table is compared again only when its fingerprint changed, so a
+        turn that built nothing costs one cheap query per target table. `seen` is the caller's memory between calls."""
+        if "key" not in seen:
+            seen["key"], seen["marks"] = answer_key(task), {}
+        key, marks = seen["key"], seen["marks"]
+        out = {}
+        for model, mark in self.dest.fingerprint(area, list(task.models)).items():
+            if marks.get(model, (None, False))[0] != mark:
+                correct = False
+                if len(mark) == 64:  # the table exists and can be read
+                    try:
+                        # its name exactly as the warehouse has it, for the quoted-name rule
+                        actual = next(t.split(".", 1)[1] for t in self.dest.list_tables(area)
+                                      if t.lower() == f"{task.name}.{model}".lower())
+                        got = _csv_round_trip(self.dest.fetch(area, actual), area.run_dir / "progress" / f"{model}.csv")
+                        result = _compare(key[model]["gold"], got, list(task.sort_keys[model]), key[model]["creditable"])
+                        correct = result["match"] and not self._quoted(actual, list(got.columns), task.order_by[model])
+                    except DestinationDown:
+                        raise
+                    except Exception:  # noqa: BLE001: whatever the attempt left half-built is simply not correct yet
+                        correct = False
+                marks[model] = (mark, correct)
+            out[model] = marks[model][1]
+        return out
 
     def _table(self, task: Task, area: Area, model: str, key: dict, present: dict[str, str]) -> dict:
         found = [name for name in present if name.lower() == model.lower()]

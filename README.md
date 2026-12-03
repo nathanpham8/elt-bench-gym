@@ -86,7 +86,15 @@ python3.11 -m venv .venv-tinker && .venv-tinker/bin/pip install -r requirements-
 Each attempt gets its own Snowflake database, role and one-day token, and its own container: ELT-Bench's task image
 behind ELT-Bench's network guard, which lets it reach Snowflake (and in full mode Airbyte and the task's sources) and
 nothing else. The model loop is tinker-cookbook's tool-using environment with ELT-Bench's prompts
-(`docs/prompt_changes.md` lists the five changes). Full-mode grading is not built yet.
+(`docs/prompt_changes.md` lists the five changes).
+
+Two modes. Transform-only: the source tables are already loaded (a clone of a template), and the reward is the
+transformation score. Full: the attempt also configures Airbyte with Terraform and runs the syncs; the reward is
+0.3 x load + 0.7 x transform. The load score is the share of source tables that are identical to ELT-Bench's stored
+reference and were loaded by Airbyte. Changing a source, touching someone else's Airbyte resources, pointing Airbyte
+at a source the task does not list, forging Airbyte's columns, or loading a source table without Airbyte makes the
+reward 0. Full mode needs Airbyte and
+ELT-Bench's source services running (`scripts/up.sh`).
 
 ## Repository layout
 

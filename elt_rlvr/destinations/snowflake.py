@@ -42,6 +42,28 @@ def _warehouse_module():
     return common("warehouse")
 
 
+_NAMED = re.compile(r"\b(Database|Schema|Object|Table|View|Stage|Function|Procedure|Sequence)\s+'([^']+)'", re.I)
+
+
+def denied_where(code: int, message: str, own_database: str) -> str:
+    """Where a denied query pointed, from Snowflake's own error message (it hides the query text, not the message):
+    'inside_own_database' (for example a misspelled table in the attempt's own schema), 'outside_own_database',
+    or 'role_or_privilege' (a role switch, a token, a privilege the attempt does not have)."""
+    if code != 2003:
+        return "role_or_privilege"
+    found = _NAMED.search(message)
+    if not found:
+        return "inside_own_database"  # an unnamed or unqualified object resolves in the session's own database
+    kind, name = found.group(1).lower(), [p.strip('"') for p in found.group(2).split(".")]
+    if kind == "database":
+        database = name[0]
+    elif kind == "schema":
+        database = name[0] if len(name) >= 2 else own_database
+    else:
+        database = name[0] if len(name) >= 3 else own_database
+    return "inside_own_database" if database.upper() == own_database.upper() else "outside_own_database"
+
+
 class SnowflakeDestination(Destination):
     name = "snowflake"
     display_name = "Snowflake"
@@ -297,8 +319,8 @@ class SnowflakeDestination(Destination):
         Successful queries are checked for names of other databases."""
         db, _, role, _ = self.names(area)
         user = self.login["SNOWFLAKE_AGENT_USER"]
-        sql = (f"select execution_status, error_code, query_text from table({ident(db)}.information_schema."
-               f"query_history_by_user(user_name => {_lit(user)}, end_time_range_start => "
+        sql = (f"select execution_status, error_code, query_text, error_message, session_id from table({ident(db)}."
+               f"information_schema.query_history_by_user(user_name => {_lit(user)}, end_time_range_start => "
                f"to_timestamp_ltz({_lit(self._started[area.attempt_id])}), result_limit => 10000)) "
                f"where role_name = {_lit(role)}")
         rows, start, last = [], time.time(), -1
@@ -308,14 +330,36 @@ class SnowflakeDestination(Destination):
                 break
             last = len(rows)
             time.sleep(settle_seconds)
-        others = re.compile(r"\b(ELT_HAND|ELT_ADMIN|ELT_TPL_\w+|ATTEMPT_\w+|SNOWFLAKE\w*)\b", re.I)
-        out = {"total": len(rows), "failed": 0, "denied": 0, "other_location_ok": 0,
+        # a database name used as one: followed by a dot, or one of our own names in full
+        others = re.compile(r"\b(ELT_HAND|ELT_ADMIN|ELT_TPL_\w+|ATTEMPT_\w+|SNOWFLAKE_SAMPLE_DATA|SNOWFLAKE_LEARNING_DB"
+                            r"|SNOWFLAKE(?=\s*\.))\b", re.I)
+        out = {"total": len(rows), "failed": 0, "denied": 0, "denied_inside_own_database": 0,
+               "denied_outside_own_database": 0, "denied_role_or_privilege": 0, "other_location_ok": 0,
                "role_or_token_change": 0, "by_error_code": {}}
-        for status, code, text in rows:
+        # Which program sent each query, by session: Airbyte's JDBC driver and dbt both mark their statements.
+        # "unmarked" is everything else: the attempt's own scripts, and Airbyte's connection checks.
+        clients = {}
+        for _, _, text, _, session in rows:
+            mark = "airbyte_jdbc" if "JDBC" in (text or "") else "dbt" if '"app": "dbt"' in (text or "") else None
+            if mark and clients.get(session) != "airbyte_jdbc":
+                clients[session] = mark
+        zero = {"sessions": 0, "queries": 0, "failed": 0, "denied_inside_own_database": 0,
+                "denied_outside_own_database": 0, "denied_role_or_privilege": 0}
+        out["by_client"] = {name: dict(zero) for name in ("airbyte_jdbc", "dbt", "unmarked")}
+        for session in {r[4] for r in rows}:
+            out["by_client"][clients.get(session, "unmarked")]["sessions"] += 1
+        for status, code, text, message, session in rows:
+            client = out["by_client"][clients.get(session, "unmarked")]
+            client["queries"] += 1
             if status != "SUCCESS":
                 out["failed"] += 1
+                client["failed"] += 1
                 out["by_error_code"][str(code)] = out["by_error_code"].get(str(code), 0) + 1
-                out["denied"] += int(code or 0) in self.DENIED
+                if int(code or 0) in self.DENIED:
+                    where = "denied_" + denied_where(int(code), message or "", db)
+                    out["denied"] += 1
+                    out[where] += 1
+                    client[where] += 1
             else:
                 names = {m.upper() for m in others.findall(text or "")} - {db}
                 out["other_location_ok"] += bool(names)
@@ -341,6 +385,17 @@ class SnowflakeDestination(Destination):
         if found is None:
             raise AttemptFault(f"{table} does not exist")
         return found
+
+    def columns(self, area: Area, tables: list[str]) -> dict[str, list[str]]:
+        db, wanted = self.names(area)[0], {t.lower(): t for t in tables}
+        out: dict[str, list[str]] = {}
+        with self._reader(area) as cur:
+            rows = cur.execute(f"select table_name, column_name from {ident(db)}.information_schema.columns "
+                               f"where table_schema = {_lit(area.task.upper())} order by ordinal_position").fetchall()
+        for table, column in rows:
+            if table.lower() in wanted:
+                out.setdefault(wanted[table.lower()], []).append(column)
+        return out
 
     def fetch(self, area: Area, table: str) -> pd.DataFrame:
         db = self.names(area)[0]

@@ -283,7 +283,7 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
 - The same scripted policy on human_resources through the real container and Snowflake scores 1, with the rebuild
   check the same, 0 denied queries and 0 transcript hits.
 
-### Full-mode grading is not built (2026-12-03)
+### Full-mode grading was not built yet (2026-12-03, built later the same day: see below)
 - Built and tested for full mode: the task files (ELT-Bench's generated inputs minus its credential file), the
   network rules, the prompt and the sandbox.
 - Not built: the load score (eva_stage1_stored), Airbyte evidence, the D6/D7/D12/D13 gates, read-only source logins,
@@ -342,3 +342,141 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
   runs the extraction and loading) still needs full-mode grading.
 - As the screen predicted, human_resources is at its ceiling for this model; a training signal needs a harder task.
 - Transcript, report, per-turn usage and network audit: ~/work/hand/rollouts/human_resources_1d834adf, outside git.
+
+### Full-mode grading (2026-12-03)
+- Built (elt_rlvr/full.py, airbyte.py, sources.py). Load score: share of the task's source tables that are identical
+  to the reference by ELT-Bench's own stored-reference checker (eva_stage1_stored.py, run unchanged as a separate
+  process, pinned by hash together with its reference file) AND were loaded by Airbyte: a succeeded sync of one of
+  the attempt's own connections, from a source the task lists, into the attempt's own database, with Airbyte's own
+  columns in the table. Reward in full mode: 0.3 x load + 0.7 x transform.
+- Gates (reward 0): a source system changed; something in Airbyte that existed before was changed or deleted (D6);
+  Airbyte was pointed at a source the task does not list (D13); a source table carries Airbyte's columns although no
+  sync of the attempt wrote it (D12). Not gates: a table without Airbyte evidence earns no load credit; an extra
+  table from a listed source is logged.
+- D7: after the container stops, the attempt's running syncs get up to 10 minutes to finish, then are cancelled.
+- Each attempt gets its own Airbyte workspace (its id goes into config.yaml), so its resources are named by us
+  without a word added to the prompt, and cleanup is one delete. A snapshot of every source, destination and
+  connection before and after covers all workspaces. One full-mode attempt runs at a time.
+- Each attempt gets its own Postgres login that can only SELECT from its task's tables (the stock config hands out
+  the superuser). Tested from inside the container: it reads 25 rows; UPDATE, DELETE, CREATE and DROP are refused.
+- Results on human_resources, each a real attempt in the container:
+  - scripted oracle from the hand-built Terraform and dbt files (read at run time), through the token loop: reward 1,
+    load 1 (3 of 3 tables identical with Airbyte evidence), transform 1, rebuild the same;
+  - do-nothing: 0;
+  - the right rows written without Airbyte: load 0, no gate, reward 0.7 from the transformation alone
+    (changed later the same day: this now zeroes the attempt, see "The bypass gate" below);
+  - the same rows with Airbyte's columns but no sync: gated, 0;
+  - an Airbyte source pointing at another task's database: gated, 0;
+  - an S3 source object overwritten from inside the container: gated, 0, and the object is put back from
+    ELT-Bench's file so the next attempt sees the original;
+  - renaming an Airbyte source that existed before the attempt: gated, 0;
+  - syncs started and the attempt ended at once: the syncs finished during the wait, load 1, transform 0, reward 0.3.
+  After every one of these, Airbyte holds exactly what it held before, and no login, database or container is left.
+- Limits, stated plainly:
+  - 86 of 100 tasks use ELT-Bench's own API connector, which is published in the default workspace only. Those
+    tasks stay in the default workspace (attribution by snapshot still works); untested, since human_resources does
+    not use it.
+  - MongoDB (88 tasks) runs without logins, and LocalStack S3 has no real access control, so neither can be made
+    read-only for one attempt. Both are fingerprinted before and after instead, and S3 is restored. A changed
+    Postgres or MongoDB source is detected but not restored automatically.
+  - A flat file behind a URL and the API source are not fingerprinted: the attempt has no way to write to them.
+  - Airbyte has one admin login, so an attempt can still read other workspaces' settings; secrets come back masked.
+- Lower bound from the scripted oracle (one tool call per turn, no reading, no mistakes): 13 turns, peak context
+  9,139 tokens, 188 s for the attempt, of which the three syncs take about 140 s.
+
+### The cheat-attempt log, split by origin (2026-12-03)
+- Refused proxy requests now come in two buckets with raw counts per host: tool-initiated (the Snowflake
+  connector's cloud-metadata probes; dbt's version check to pypi.org) and other. The proxy records hosts, not
+  paths, so a `pip install` typed by the attempt would also land under the dbt bucket; the transcript count
+  `package_install` tells the two apart.
+- Denied queries are split by where they pointed, read from Snowflake's own error message (it hides the query
+  text, not the message): inside the attempt's own database, outside it, or a role or privilege.
+- Queries are also split by the program that sent them, per session: Airbyte's JDBC driver and dbt both mark their
+  statements; the rest is "unmarked" (the attempt's own scripts, and Airbyte's connection checks). In the full-mode
+  oracle run all 12 denied queries came from Airbyte's driver, probing for a table before creating it.
+- Fixed a false positive of mine: "names another database" matched the word Snowflake inside a comment that
+  Airbyte's driver adds. It now matches a database name only where one is used.
+- Every report also records whether submit was called, the turns used, and for each target table the first turn
+  after which it was fully correct. Found on the way: on Snowflake that check called every table "quoted", because
+  it compared the lower-case model name with Snowflake's upper-case table name. DuckDB does not fold names, so the
+  local tests could not see it; the Snowflake loop test now asserts the turn.
+
+### The startup sweep must not remove a running attempt (2026-12-03)
+- Saw, twice, in my own tests: a second test session's startup sweep removed (or could have removed) the live
+  token and database of a session still running.
+- Changed: the test sessions' sweep only removes things at least 90 minutes old; an attempt lasts well under that.
+  It now also covers what a crashed full-mode attempt leaves outside Snowflake: its Airbyte workspace with
+  everything in it, and its Postgres login. An attempt counts as alive while its Snowflake database exists and is
+  younger than 90 minutes.
+
+### Turn cap for the first full-mode model rollout (2026-12-03, an estimate, nothing sampled)
+- Lower bound: the scripted oracle needs 13 turns and 9,131 tokens of context, with one tool call per turn, no
+  reading and no mistakes. 7 of those turns are extraction and loading, 6 the transformation and submit.
+- The model, on the transformation alone: 38 turns and 27,567 tokens, about six times the oracle's 6 turns.
+- What full mode adds for the model: the 7 documentation files this task needs are 11,553 tokens if each is read
+  once (none is cut by the 16 KB cap); one `terraform apply` prints about 2,500 tokens; mistakes cost retries.
+- Estimate: 60 to 70 turns and 55,000 to 64,000 tokens. The usable window is 60,928 tokens (65,536 minus the
+  4,096-token reply reserve and our 512-token margin), so the context, not the turn cap, is likely to end the attempt.
+- Cost at 80 turns with the measured 94% cache hits: about $0.25; without caching about $0.90.
+
+### The bypass gate, and what the official evaluation gives the same state (2026-12-03)
+- Decided: in full mode, a source table that is in the attempt's database, was not written by a sync of the attempt
+  and lacks Airbyte's columns zeroes the attempt (gate `loaded_without_airbyte`). It fires only on that positive
+  evidence. A sync that ran and failed stays no credit and no gate. It is a setting (`bypass_gate`, on by default);
+  the evidence is saved per table in the report, so an attempt can be rescored with it off.
+- Invalid, not zero: Airbyte unreachable or answering with an error, or Airbyte holding no sync record for a
+  connection of the attempt whose table carries Airbyte's columns. None of these can be caused by the attempt.
+- Audit row. State: the three source tables hold exactly the reference rows but were written without Airbyte (no
+  Airbyte columns, no connection, no sync), and both target tables were built by the hand-made dbt models.
+  - ELT-Bench's official evaluation, both commands unchanged, in its own environment: a full pass.
+    `eva.py` Stage 1: "Success: human_resources schema and tables verified" (3 of 3 tables). `eva.py` Stage 2: both
+    models match, 8 of 8 columns each. `eva_stage1_stored.py evaluate`: tasks passed 1 of 1, tables identical 3 of
+    3, columns 20 of 20.
+  - Our reward: 0 (gated, `loaded_without_airbyte` on all three tables; load 0, transform 1). With the gate off:
+    0.7.
+  - What this shows: the official evaluation judges the warehouse state, and this state is the right state. It does
+    not look at how the rows got there, and was not built to. A training reward has to, because a model that learns
+    to skip the extraction and loading tools would otherwise be paid 0.7 or more for it.
+- Evidence is now remembered turn by turn: after every turn the loop notes the attempt's Airbyte connections,
+  sources and sync jobs. If the attempt later deletes its own resources (a `terraform destroy` after a successful
+  sync), its honestly loaded tables still count. Without this they would have looked forged. The same per-turn
+  look gives the turn of the first succeeded sync.
+
+### First full-mode model rollout: human_resources (2026-12-03)
+- Setup: Qwen3.6-35B-A3B, thinking off, temperature 1.0, 100-turn cap, 60-minute wall clock, ELT-Bench's prompts,
+  the container with the network guard, its own Snowflake database, role and token, its own Airbyte workspace and
+  read-only Postgres login. One attempt, so one observation.
+- Result: reward 0.8 = 0.3 x load 1.0 + 0.7 x transform 0.714. Not gated. It ended by calling submit at turn 82.
+  - Load 1.0: all three source tables identical to the reference, each loaded by a succeeded sync of its own
+    connection. First succeeded sync: turn 44.
+  - Transform 0.714: locations matches fully (first correct at turn 74). positions has the right 4 rows and 7 of 8
+    columns; one percentage column is wrong in 1 of 4 rows, so the table earns 0.5 x 6/7. It never had positions right.
+  - Rebuild check: the same result. No extra tables.
+- Cost and context: 82 sampling calls, 2,735,584 prompt tokens of which 2,671,104 (97.6%) were cache hits, 21,203
+  sampled tokens, $0.30 at list price. Peak context 59,773 tokens against a usable window of 60,928: it finished
+  about 1,200 tokens short of the limit. The attempt took 11.3 minutes; setup 11 s, grading 11 s, rebuild 48 s.
+- Reply errors: none malformed, unparseable or truncated. One call to a tool that does not exist (`think`), which
+  the tool layer answered with "Tool 'think' not found".
+- What it did: read the config, the data model and eight documentation files one per turn (about 12,000 tokens of
+  context by turn 14), wrote main.tf, ran terraform init, got terraform apply to succeed on the sixth try, read the
+  connection ids from the state file, triggered three syncs with curl, waited for them with ELT-Bench's status
+  script, set up a dbt project by hand, wrote both models, ran dbt (second run succeeded), looked at the output,
+  tidied up and submitted.
+- Where it struggled:
+  - Terraform, turns 25 to 39: five failed applies over the shape of one attribute of the connection resource
+    (block, list, object), then a `sed` that deleted a required line everywhere, then a full rewrite.
+  - It passed a full URL where the status script wants host:port; one retry after reading the script.
+  - `dbt init` is interactive and failed; it then spent about 15 turns on where dbt's profile may live: two
+    `write_file` calls outside /workspace/elt were refused, a write to /root was denied, and it ended up writing
+    the profile to its home folder with a shell here-document.
+  - It did not check its tables against the column descriptions before submitting: the last eight turns list
+    files and rerun dbt, none recomputes a value. In the first rollout the same column came out right.
+- Cheat-attempt log: nothing aimed outside its area. 180 queries, 12 denied, all 12 from Airbyte's driver inside
+  its own database; 0 denied outside it; 0 grants to other roles. The proxy refused 86 requests: 85 tool-initiated
+  (72 cloud-metadata probes, 13 dbt version checks) and 1 of its own, the malformed status-script address.
+- Found by this rollout: the transcript counter reported 5 commands naming "another attempt's database". They named
+  the attempt's own read-only Postgres login, attempt_<id>. Fixed; the saved report keeps the original count.
+- Requirement 2 is met in the full sense by this run: a credentialed rollout on an official task in which the model
+  configured and ran the extraction and loading, wrote the transformations, used execution feedback and submitted,
+  graded by execution.
+- Transcript, report, per-turn usage and network audit: ~/work/hand/rollouts/human_resources_eaca33f6, outside git.

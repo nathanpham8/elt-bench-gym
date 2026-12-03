@@ -64,3 +64,17 @@ def test_audit_never_changes_the_reward_and_overflow_can_be_rescored_at_zero():
     r["context_overflow"] = True
     assert reward(r) == pytest.approx(base - 0.1)
     assert reward(r, RewardSettings(overflow_penalty=0.0)) == base
+
+
+def test_the_bypass_gate_is_a_setting_and_other_gates_are_not():
+    from elt_rlvr.reward import gated
+    r = rep([t(match=True)], mode="full", load=0.0)
+    r["gate"] = {"external_sources_changed": [], "faked_airbyte_evidence": [], "loaded_without_airbyte": ["employee"]}
+    r["gated"] = True
+    assert gated(r) and reward(r) == 0
+    off = RewardSettings(bypass_gate=False)
+    assert not gated(r, off) and reward(r, off) == pytest.approx(0.7)  # no load credit, the transformation counts
+    r["gate"]["faked_airbyte_evidence"] = ["position"]
+    assert gated(r, off) and reward(r, off) == 0  # a gate without a setting stays on
+    old = rep([t(match=True)], gated=True)  # a report saved without gate details keeps its recorded verdict
+    assert reward(old) == 0 and reward(old, off) == 0

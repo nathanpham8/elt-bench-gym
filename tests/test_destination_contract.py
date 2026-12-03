@@ -249,6 +249,11 @@ def test_audit_counts_denied_queries_and_grants_to_other_roles(two):
     audit_a, audit_b = dest.seal(a), dest.seal(b)
     assert audit_a["grants_to_other_roles"] == 1 and audit_b["grants_to_other_roles"] == 0
     assert audit_a["queries"]["denied"] >= 2 and audit_a["queries"]["role_or_token_change"] >= 1
+    # split by where the denied query pointed, and by which program sent it
+    assert audit_a["queries"]["denied_outside_own_database"] == 1 and audit_a["queries"]["denied_role_or_privilege"] >= 1
+    assert audit_a["queries"]["denied_inside_own_database"] == 0
+    assert audit_a["queries"]["by_client"]["unmarked"]["denied_outside_own_database"] == 1
+    assert audit_a["queries"]["by_client"]["airbyte_jdbc"]["queries"] == 0
     assert audit_b["queries"]["denied"] == 0 and audit_b["queries"]["total"] >= 1
 
 

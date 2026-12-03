@@ -49,6 +49,11 @@ class Destination(ABC):
     def create(self, task: Task, attempt_id: str) -> Area:
         """Make a new area holding the task's source tables and nothing else."""
 
+    def columns(self, area: Area, tables: list[str]) -> dict[str, list[str]]:
+        """{table: its column names} for those of `tables` that exist in the area. Full mode uses it to see
+        whether a loaded table carries Airbyte's own columns."""
+        raise NotImplementedError
+
     def network_endpoints(self) -> list[tuple[str, int]]:
         """Host and port pairs an attempt's sandbox must reach to use this warehouse. Default: none."""
         return []

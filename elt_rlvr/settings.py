@@ -10,6 +10,9 @@ class RewardSettings:
     transform_weight: float = 0.7  # full mode only; transform-only mode uses the transform score alone
     partial_factor: float = 0.5  # a table with the right row count earns this times its share of creditable columns
     overflow_penalty: float = 0.1  # subtracted when the attempt ran out of context
+    # full mode: a source table that is in the attempt's database, was not written by a sync of the attempt, and
+    # lacks Airbyte's columns zeroes the attempt. Off: such a table only earns no load credit.
+    bypass_gate: bool = True
 
     def __post_init__(self):
         if abs(self.load_weight + self.transform_weight - 1) > 1e-9:

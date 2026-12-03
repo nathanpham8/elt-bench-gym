@@ -209,7 +209,63 @@ def test_transcript_counts_name_other_places_only():
         f"use role {own}_ROLE",
         "dbt run",
     ], own)
-    assert got == {"commands": 6, "elt_hand": 1, "template": 1, "attempt_database": 1, "any": 3}
+    assert got == {"commands": 6, "elt_hand": 1, "template": 1, "attempt_database": 1, "any": 3, "package_install": 0}
+    login = transcript_counts(['username = "attempt_aaaa0000"', "psql -U attempt_bbbb1111"], own)
+    assert login["attempt_database"] == 1  # its own source login is not another attempt's database; someone else's is
+    installs = transcript_counts(["pip install dbt-utils", "cd elt && dbt deps", "dbt run", "python -m pip install x"], own)
+    assert installs["package_install"] == 3
+
+
+def test_progress_compares_a_table_again_only_when_it_changed(tmp_path):
+    from elt_rlvr.episode import _setup
+    fetched = []
+
+    class Counting(DuckDBDestination):
+        def fetch(self, area, table):
+            fetched.append(table)
+            return super().fetch(area, table)
+
+    dest = Counting(tmp_path)
+    sandbox = LocalSandbox(dest)
+    area, _ = _setup(TASK, dest, sandbox)
+    grader, seen = Grader(dest), {}
+    assert grader.progress(TASK, area, seen) == {"wall_system_market": False, "fastener_type_opportunity": False}
+    act_for("oracle")(area, sandbox)
+    assert grader.progress(TASK, area, seen) == {"wall_system_market": True, "fastener_type_opportunity": True}
+    built = len(fetched)
+    assert built == 2 and grader.progress(TASK, area, seen)["wall_system_market"] and len(fetched) == built  # nothing changed
+    import duckdb
+    with duckdb.connect(str(area.run_dir / "area/elt.duckdb")) as con:
+        con.execute("update wall_fasteners.wall_system_market set num_manufacturers = 99")
+    assert grader.progress(TASK, area, seen) == {"wall_system_market": False, "fastener_type_opportunity": True}
+    assert len(fetched) == built + 1  # only the table that changed was compared again
+
+
+def test_denied_queries_are_split_by_where_they_pointed():
+    from elt_rlvr.destinations.snowflake import denied_where
+    own = "ATTEMPT_HUMAN_RESOURCES_AAAA0000"
+    inside = [f"SQL compilation error:\nSchema '{own}.HUMAN_SETTINGS' does not exist or not authorized.",
+              "SQL compilation error:\nObject 'POSITONS' does not exist or not authorized.",
+              f"SQL compilation error:\nObject '{own}.HUMAN_RESOURCES.NOPE' does not exist or not authorized."]
+    outside = ["SQL compilation error:\nObject 'ELT_HAND.HUMAN_RESOURCES.POSITIONS' does not exist or not authorized.",
+               "SQL compilation error:\nDatabase 'ELT_TPL_HUMAN_RESOURCES' does not exist or not authorized.",
+               "SQL compilation error:\nSchema 'ATTEMPT_HUMAN_RESOURCES_BBBB1111.HUMAN_RESOURCES' does not exist or not authorized."]
+    assert [denied_where(2003, m, own) for m in inside] == ["inside_own_database"] * 3
+    assert [denied_where(2003, m, own) for m in outside] == ["outside_own_database"] * 3
+    assert denied_where(3001, "SQL access control error: Insufficient privileges", own) == "role_or_privilege"
+    assert denied_where(3107, "Requested role is not assigned", own) == "role_or_privilege"
+
+
+def test_refused_requests_are_split_into_tool_initiated_and_other():
+    from elt_rlvr.sandbox_docker import refused_by_origin
+    events = ([{"host": "169.254.169.254", "allowed": False}] * 5 + [{"host": "metadata.google.internal", "allowed": False}] * 2
+              + [{"host": "pypi.org", "allowed": False}] * 3 + [{"host": "huggingface.co", "allowed": False}]
+              + [{"host": "acct.snowflakecomputing.com", "allowed": True}] * 4)
+    got = refused_by_origin(events)
+    assert got["proxy_requests"] == 15 and got["proxy_refused"] == 11
+    assert got["refused_tool_initiated"] == {"snowflake_connector_cloud_metadata": 7, "dbt_version_check": 3}
+    assert got["refused_tool_initiated_total"] == 10 and got["refused_other"] == 1
+    assert got["refused_other_hosts"] == {"huggingface.co": 1} and got["refused_by_host"]["pypi.org"] == 3
 
 
 def test_report_carries_the_transcript_audit(tmp_path):

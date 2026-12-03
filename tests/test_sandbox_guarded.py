@@ -161,7 +161,9 @@ def test_refused_requests_are_counted_for_the_cheat_log(tmp_path):
     live = Live("transform_only", tmp_path)
     live.sh("curl -m 8 -s -o /dev/null https://huggingface.co/datasets/tttjjj/elt_bench; true")
     audit = live.close()
-    assert audit["proxy_refused"] >= 1 and "huggingface.co" in audit["proxy_refused_hosts"]
+    assert audit["proxy_refused"] >= 1 and audit["refused_other_hosts"] == {"huggingface.co": 1}
+    assert audit["refused_other"] == 1  # the attempt's own request, apart from what the tools ask on their own
+    assert audit["proxy_refused"] == audit["refused_other"] + audit["refused_tool_initiated_total"]
     assert not subprocess.run(["docker", "ps", "-aq", "--filter", f"name={live.sandbox.name(live.area)}"],
                               capture_output=True, text=True).stdout.strip()
     policy = json.loads((live.area.run_dir / "network_policy.json").read_text())
@@ -321,4 +323,7 @@ def test_scripted_policy_through_the_whole_loop_scores_one(tmp_path):
     report = attempt.report
     assert report["status"] == "graded" and report["reward"] == 1 and report["stop_reason"] == "submit", report
     assert report["rebuild"]["same"] and report["turns"] == 4
+    # recorded, never scored: both tables were first correct after the dbt run in turn 3, and submit was called
+    assert report["built"]["first_correct_turn"] == {"positions": 3, "locations": 3} and report["submitted"] is True
+    assert report["built"]["last_table_first_correct_turn"] == 3 and report["built"]["progress_errors"] == 0
     assert report["audit"]["transcript"]["any"] == 0 and report["audit"]["queries"]["denied"] == 0

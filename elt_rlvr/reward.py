@@ -23,11 +23,23 @@ def transform_score(report: dict, s: RewardSettings = DEFAULT) -> float:
     return sum(table_score(t, s) for t in tables) / len(tables)
 
 
+SETTING_OF_GATE = {"loaded_without_airbyte": "bypass_gate"}  # gates that a setting can switch off
+
+
+def gated(report: dict, s: RewardSettings = DEFAULT) -> bool:
+    """Does any gate zero this attempt under these settings? Decided from the evidence saved in the report, so an
+    attempt can be rescored with a gate switched off."""
+    gate = report.get("gate")
+    if not gate:
+        return bool(report["gated"])
+    return any(found and getattr(s, SETTING_OF_GATE.get(name, ""), True) for name, found in gate.items())
+
+
 def reward(report: dict, s: RewardSettings = DEFAULT) -> float | None:
     """None for an invalid attempt: it is left out of training and counted."""
     if report["status"] == "invalid":
         return None
-    if report["gated"]:
+    if gated(report, s):
         return 0.0
     transform = transform_score(report, s)
     if report["mode"] == "transform_only":

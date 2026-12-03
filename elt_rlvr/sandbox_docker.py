@@ -111,6 +111,32 @@ def inside_writable(path: str) -> str:
     return full
 
 
+# Requests the installed tools make on their own, whatever the attempt does. The proxy refuses them like any other.
+TOOL_INITIATED = {
+    "snowflake_connector_cloud_metadata": {"169.254.169.254", "metadata.google.internal", "169.254.170.2",
+                                           "metadata.azure.com"},  # the connector asks which cloud it runs in
+    "dbt_version_check": {"pypi.org"},  # dbt asks PyPI for its latest version
+}
+
+
+def refused_by_origin(events: list[dict]) -> dict:
+    """Raw counts of the proxy's refused requests: per host, and split into the tools' own requests and the rest.
+    The proxy records hosts, not paths, so a `pip install` typed by the attempt also counts under dbt_version_check;
+    the transcript count `package_install` tells the two apart."""
+    refused: dict[str, int] = {}
+    for e in events:
+        if not e.get("allowed"):
+            host = str(e.get("host"))
+            refused[host] = refused.get(host, 0) + 1
+    tools = {name: sum(n for host, n in refused.items() if host in hosts) for name, hosts in TOOL_INITIATED.items()}
+    known = set().union(*TOOL_INITIATED.values())
+    other = {host: n for host, n in refused.items() if host not in known}
+    return {"proxy_requests": len(events), "proxy_refused": sum(refused.values()),
+            "refused_tool_initiated": tools, "refused_tool_initiated_total": sum(tools.values()),
+            "refused_other": sum(other.values()), "refused_other_hosts": dict(sorted(other.items())[:50]),
+            "refused_by_host": dict(sorted(refused.items())[:50])}
+
+
 class GuardedSandbox:
     inside = True
     enforces_network = True
@@ -215,9 +241,7 @@ class GuardedSandbox:
             guard.close()
         except Exception:
             pass
-        refused = [e for e in events if not e.get("allowed")]
-        return {"proxy_requests": len(events), "proxy_refused": len(refused),
-                "proxy_refused_hosts": sorted({str(e.get("host")) for e in refused})[:20]}
+        return refused_by_origin(events)
 
 
 class GuardedSession:
