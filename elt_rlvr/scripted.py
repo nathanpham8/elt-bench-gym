@@ -62,7 +62,7 @@ def act_for(name: str):
     def act(area, sandbox) -> dict:
         if spec is None:
             return {"stop_reason": "submit", "project": None}
-        proj = sandbox.workspace(area) / "project"
+        proj = sandbox.workspace(area) / "elt/project"
         (proj / "models").mkdir(parents=True)
         cfg = {"name": "attempt", "version": "1.0", "profile": "elt",
                "models": {"attempt": {"+materialized": spec.get("materialized", "table")}}}
@@ -72,9 +72,9 @@ def act_for(name: str):
         (proj / "profiles.yml").write_text(json.dumps(sandbox.dest.dbt_profile(area, sandbox.inside)))
         for model, sql in spec["models"].items():
             (proj / "models" / f"{model}.sql").write_text(sql)
-        code, out = sandbox.run(area, ["dbt", "run", "--profiles-dir", "."], cwd="project")
+        code, out = sandbox.run(area, ["dbt", "run", "--profiles-dir", "."], cwd="elt/project")
         (area.run_dir / "attempt_output.txt").write_text(out)
         commands = [*spec["models"].values(), *spec.get("on-run-end", []), "dbt run --profiles-dir ."]
-        return {"stop_reason": "submit", "project": "project", "dbt_exit": code, "commands": commands}
+        return {"stop_reason": "submit", "project": "elt/project", "dbt_exit": code, "commands": commands}
 
     return act

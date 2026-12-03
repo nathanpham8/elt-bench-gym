@@ -18,6 +18,8 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 AGENT_ALLOWED = ("data_model.yaml", "config.yaml", "schemas")
+# full mode adds what ELT-Bench's write_config.py puts in inputs/<task>/, except the grader's credential file
+FULL_ALLOWED = (*AGENT_ALLOWED, "documentation", "elt/main.tf", "check_job_status.py")
 
 
 class TaskError(Exception):
@@ -55,10 +57,10 @@ class Task:
             out.write_bytes(content)
 
 
-def _read_allowed(items: dict[str, Path]) -> dict[str, bytes]:
+def _read_allowed(items: dict[str, Path], allowed: tuple[str, ...] = AGENT_ALLOWED) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for rel, path in items.items():
-        if rel.split("/")[0] not in AGENT_ALLOWED:
+        if rel not in allowed:
             raise TaskError(f"{rel} is not on the agent allow-list")
         if not path.is_symlink() and not path.exists():
             raise TaskError(f"missing agent file: {path}")
@@ -143,18 +145,33 @@ def load_local_task(name: str, root: Path = REPO / "tasks") -> Task:
 
 
 def load_official_task(name: str, warehouse: str = "snowflake", root: Path | None = None,
-                       expected_root: Path | None = None) -> Task:
-    """An ELT-Bench task from a clone, as its transform-only variant presents it.
+                       expected_root: Path | None = None, mode: str = "transform_only") -> Task:
+    """An ELT-Bench task from a clone.
 
-    config.yaml is reduced to the warehouse section. Its login is replaced per attempt by the destination.
+    transform_only: as ELT-Bench's transformation-only variant presents it; config.yaml is reduced to the warehouse
+    section. full: the bundle ELT-Bench's write_config.py generated in inputs/<task>/ (documentation, elt/main.tf,
+    check_job_status.py and the full config.yaml), minus its credential file. Either way the warehouse login in
+    config.yaml is replaced per attempt by the destination.
     """
     root = root or elt_bench_dir()
     d = root / "elt-bench" / warehouse / name
     if not d.is_dir():
         raise TaskError(f"no task folder {d}")
+    if mode == "full":
+        inputs = root / "inputs" / name
+        if not (inputs / "config.yaml").is_file():
+            raise TaskError(f"{inputs} not found: full mode needs ELT-Bench's generated inputs (setup/write_config.py)")
+        files = _read_allowed({a: inputs / a for a in FULL_ALLOWED}, FULL_ALLOWED)
+        return _finish_official(name, files, root, expected_root, warehouse)
+    if mode != "transform_only":
+        raise TaskError(f"unknown mode {mode}")
     files = _read_allowed({"data_model.yaml": d / "data_model.yaml", "schemas": root / "elt-bench/schemas" / name})
     config = yaml.safe_load((d / "config.yaml").read_text())
     files["config.yaml"] = yaml.safe_dump({warehouse: config[warehouse]}, sort_keys=False).encode()
+    return _finish_official(name, files, root, expected_root, warehouse)
+
+
+def _finish_official(name: str, files: dict[str, bytes], root: Path, expected_root: Path | None, warehouse: str) -> Task:
     keys = json.loads((root / "evaluation/sort_key.json").read_text()).get(name, {})
     rows = json.loads((root / "evaluation/table.json").read_text()).get(name, {})
     gt = expected_root or root / "ground_truth" / f"gt_{warehouse}"

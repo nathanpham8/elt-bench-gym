@@ -1,0 +1,9 @@
+# Model attempts and training (build steps 3 and 4): everything above, plus Tinker and tinker-cookbook at the commit
+# this project was built against. CPU-only torch: the cookbook needs it for rendering, not for computing.
+-r requirements-snowflake.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+tinker==0.41.0
+tinker-cookbook @ git+https://github.com/thinking-machines-lab/tinker-cookbook@a8e719a50f21290d02e6e53899128ee37d1d2364
+torch==2.15.0+cpu
+transformers==5.24.0
+pytest-asyncio>=0.23.0

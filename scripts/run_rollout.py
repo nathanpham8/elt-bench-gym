@@ -1,0 +1,127 @@
+"""One model attempt on one task, graded by execution (requirement 2).
+
+    python scripts/run_rollout.py --task human_resources --mode transform_only            # samples with Tinker: costs money
+    python scripts/run_rollout.py --task human_resources --mode transform_only --dry-run  # no sampling, no cost
+
+--dry-run starts a real attempt (warehouse area, container, network guard), prints the exact prompt the model would
+get and its length in tokens, then frees everything without sampling.
+
+Needs requirements-tinker.txt, TINKER_API_KEY in .env (not for --dry-run), and for the snowflake backend the
+Snowflake login, the task image and ELT-Bench with inputs and ground truth (ELT_BENCH_DIR).
+Reuses tinker-cookbook's TinkerTokenCompleter and do_single_rollout for the sampling loop.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+from tinker_cookbook import tokenizer_utils  # noqa: E402
+from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter  # noqa: E402
+from tinker_cookbook.renderers import get_renderer  # noqa: E402
+from tinker_cookbook.rl.rollouts import do_single_rollout  # noqa: E402
+
+from elt_rlvr.env import MODEL, RENDERER, InvalidAttempt, Limits, backend, build_env  # noqa: E402
+from elt_rlvr.episode import Attempt  # noqa: E402
+
+# dollars per million tokens for Qwen/Qwen3.6-35B-A3B, list prices recorded in docs/findings.md (2026-12-01)
+PRICE = {"prompt": 0.45, "cached_prompt": 0.09, "sampled": 1.335}
+
+
+class Counting(TokenCompleter):
+    """Wraps the sampler to add up what each turn was billed for."""
+
+    def __init__(self, inner: TokenCompleter):
+        self.inner, self.turns = inner, []
+
+    async def __call__(self, model_input, stop, *, max_tokens=None):
+        out = await self.inner(model_input, stop, max_tokens=max_tokens)
+        self.turns.append({"prompt": model_input.length, "cached": out.prompt_cache_hit_tokens, "sampled": len(out.tokens)})
+        return out
+
+    def usage(self) -> dict:
+        prompt, cached = sum(t["prompt"] for t in self.turns), sum(t["cached"] for t in self.turns)
+        sampled = sum(t["sampled"] for t in self.turns)
+        cost = ((prompt - cached) * PRICE["prompt"] + cached * PRICE["cached_prompt"] + sampled * PRICE["sampled"]) / 1e6
+        return {"turns": len(self.turns), "prompt_tokens": prompt, "cached_prompt_tokens": cached,
+                "sampled_tokens": sampled, "dollars_at_list_price": round(cost, 4), "per_turn": self.turns}
+
+
+def load_env_file() -> None:
+    for line in (REPO / ".env").read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.strip().split("=", 1)
+            os.environ.setdefault(k, v.strip().strip('"').strip("'"))
+
+
+async def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--task", default="human_resources")
+    ap.add_argument("--mode", default="transform_only", choices=["transform_only", "full"])
+    ap.add_argument("--backend", default="snowflake", choices=["snowflake", "local"])
+    ap.add_argument("--max-turns", type=int, default=Limits().max_turns)
+    ap.add_argument("--wall-clock-minutes", type=float, default=Limits().wall_clock_seconds / 60)
+    ap.add_argument("--runs", type=Path, default=REPO / "runs")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    limits = Limits(max_turns=args.max_turns, wall_clock_seconds=args.wall_clock_minutes * 60)
+    tokenizer = tokenizer_utils.get_tokenizer(MODEL)
+    renderer = get_renderer(RENDERER, tokenizer)
+    task, dest, sandbox = backend(args.backend, args.task, args.mode, args.runs)
+    attempt = Attempt(task, dest, sandbox, mode=args.mode, allow_ungraded=args.dry_run,
+                      log=None if args.dry_run else args.runs / "run_log.jsonl")
+    if not attempt.start():
+        print("INVALID before the first turn:", attempt.report["invalid_reason"])
+        return 2
+    try:
+        env = build_env(attempt, renderer, limits)
+        if args.dry_run:
+            messages = env.message_env.initial_messages
+            prompt = renderer.build_generation_prompt(messages)
+            print(tokenizer.decode(prompt.to_ints()))
+            print(f"\n[first prompt: {prompt.length} tokens; limits: {limits}]")
+            return 0
+        import tinker
+        load_env_file()
+        sampler = tinker.ServiceClient().create_sampling_client(base_model=MODEL)
+        policy = Counting(TinkerTokenCompleter(sampler, max_tokens=limits.max_generation_tokens, temperature=1.0,
+                                               context_window=limits.context_window))
+        try:
+            await do_single_rollout(policy, env)
+        except InvalidAttempt as e:
+            print("INVALID:", e)
+        report = attempt.report or {}
+        usage = policy.usage()
+        # tokens of tool output that followed each reply, from the transcript
+        turn, history = -1, env.message_env.history[len(env.message_env.initial_messages):]
+        for message in history:
+            if message["role"] == "assistant":
+                turn += 1
+            elif 0 <= turn < len(usage["per_turn"]):
+                tokens = len(tokenizer.encode(str(message["content"]), add_special_tokens=False))
+                usage["per_turn"][turn]["tool_output"] = usage["per_turn"][turn].get("tool_output", 0) + tokens
+        if attempt.area is not None:
+            (attempt.area.run_dir / "usage.json").write_text(json.dumps(usage, indent=1))
+        print(json.dumps({k: report.get(k) for k in ("attempt_id", "status", "reward", "transform", "load", "gated",
+                                                      "stop_reason", "turns", "reply_errors", "flags", "seconds")},
+                         indent=1, default=str))
+        print(json.dumps({k: v for k, v in usage.items() if k != "per_turn"}, indent=1))
+        print("turn  context  cached  reply  tool_output")
+        for n, t in enumerate(usage["per_turn"], 1):
+            print(f"{n:4} {t['prompt']:8} {t['cached']:7} {t['sampled']:6} {t.get('tool_output', 0):12}")
+        return 0 if report.get("status") == "graded" else 2
+    finally:
+        # frees the area and the container if the attempt did not reach its normal end
+        attempt.abort("dry run" if args.dry_run else "aborted before grading")
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

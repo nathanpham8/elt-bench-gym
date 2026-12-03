@@ -182,18 +182,6 @@ def sf(tmp_path):
     return SnowAdapter(tmp_path)
 
 
-@pytest.fixture(scope="session", autouse=True)
-def sweep_snowflake_once():
-    """Start every test session clean: remove attempt tokens, roles and databases left by earlier runs."""
-    if snowflake_login.load() is None:
-        return
-    from elt_rlvr.destinations.snowflake import SnowflakeDestination
-    try:
-        SnowflakeDestination().sweep()
-    except DestinationDown:
-        pass
-
-
 @pytest.fixture
 def two(sf):
     a = sf.dest.create(sf.task, new_attempt_id(sf.task.name))
@@ -373,16 +361,16 @@ def test_oracle_and_do_nothing_attempts_on_snowflake(sf, tmp_path):
     sandbox = LocalSandbox(dest)
 
     def oracle(area, sb):
-        proj = sb.workspace(area) / "project"
+        proj = sb.workspace(area) / "elt/project"
         (proj / "models").mkdir(parents=True)
         for f in HAND.glob("*.sql"):
             shutil.copy(f, proj / "models" / f.name)
         (proj / "dbt_project.yml").write_text(json.dumps({"name": "attempt", "version": "1.0", "profile": "elt",
                                                           "models": {"attempt": {"+materialized": "table"}}}))
         (proj / "profiles.yml").write_text(json.dumps(dest.dbt_profile(area)))
-        code, out = sb.run(area, ["dbt", "run", "--profiles-dir", "."], cwd="project")
+        code, out = sb.run(area, ["dbt", "run", "--profiles-dir", "."], cwd="elt/project")
         assert code == 0, out[-2000:]
-        return {"stop_reason": "submit", "project": "project"}
+        return {"stop_reason": "submit", "project": "elt/project"}
 
     good = run_attempt(sf.task, dest, sandbox, oracle, log=tmp_path / "log.jsonl")
     nothing = run_attempt(sf.task, dest, sandbox, lambda a, s: {"stop_reason": "submit", "project": None})

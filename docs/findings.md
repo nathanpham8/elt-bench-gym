@@ -231,3 +231,114 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
   university 1 each. human_resources: none. One is a key-like column (superstore products.PRODUCT_ID).
 - Not checked: values the pull request changes rather than removes (for example duplicate rows), since its corrected
   ground truth is a separate Google Drive download, not in the pull request's files.
+
+### The sandbox: ELT-Bench's network guard around our container (2026-12-03)
+- Built: one container per attempt from ELT-Bench's task image with its offline-deps layer (`elt-swe:restricted`,
+  both Dockerfiles unchanged), started the way its Claude runner starts one: idle, all capabilities dropped,
+  no-new-privileges, then `ContainerNetworkGuard.install` (default-deny rules inside the container's network
+  namespace, read back and verified, plus a default-deny proxy on the host), and only then the first command.
+  /workspace is read-only with /workspace/elt writable, as its Codex runner mounts it.
+- Different from ELT-Bench's `build_network_policy` on purpose: no model API endpoint (sampling is outside the
+  container) and no flat-file host (Airbyte downloads Google Drive files, the container never needs to).
+- Probe from inside (direct connection / through the proxy), transform-only: the Snowflake account host blocked /
+  200; every other target blocked / 403: example.com, 1.1.1.1, github.com, huggingface.co (where the ground truth is
+  published), pypi.org, drive.google.com, both Tinker API hosts, the cloud metadata address, the five source and
+  Airbyte services, and the host's own ssh, Airbyte and Postgres ports. Full mode additionally: Postgres open
+  directly on its port, Airbyte and LocalStack 200 through the proxy; MongoDB and the source API, which
+  human_resources does not list, stay blocked.
+- Inside there is no repository, .env, .secrets, key file, ground truth, hand-built solution, grader credential file
+  or Docker socket; the only host mounts are /workspace (ro) and /workspace/elt (rw); the environment holds no
+  login; the workspace holds the attempt's own login and nothing of the grader's.
+- Saw: the Snowflake connector itself probes the cloud metadata address (169.254.169.254, metadata.google.internal)
+  on every connection, and the proxy refuses it. So an honest attempt's refused-request count is not zero; the
+  cheat-attempt log keeps the refused host names as well as the count.
+- DNS still resolves inside (Docker's resolver on loopback), as ELT-Bench notes: a name can be looked up, nothing
+  can be connected to. DNS as a data channel is not closed; listed as a limitation.
+- Image versions (the lab's Dockerfile does not pin them; built 2026-12-02): dbt-core 1.12.7, dbt-snowflake 1.12.5,
+  snowflake-connector-python 5.2.0, Terraform 1.17.3, Python 3.11.18. Setup of one attempt (area, role, token,
+  container, guard) takes about 27 s.
+
+### The Qwen renderer turns JSON-looking tool parameters into JSON values (2026-12-03)
+- Expected: a tool parameter arrives as the text the model wrote.
+- Saw, in the first scripted run through the loop: a `write_file` whose content was JSON arrived as a dict, and the
+  cookbook rejected the call with "Input should be a valid string". The same happens to a command that is just
+  `true` (a boolean) or `42` (a number). A model would have hit this on any JSON file.
+- Changed: our tools turn string parameters back into text before validation (`TextArgs` in elt_rlvr/tools.py).
+  Formatting of such JSON is normalised (2-space indent), its content is unchanged.
+
+### Every way an episode ends is graded (2026-12-03)
+- The cookbook skips the grader on: a turn that hits its token cap, a response it cannot frame, a turn whose tool
+  calls are all malformed, and its own context check. Our loop ends the episode itself first (context limit with a
+  512-token margin, wall clock), and a wrapper grades anything the cookbook still ends on its own.
+- Tested with a scripted policy that emits the Qwen tool-call format, on DuckDB without credentials: submit, no tool
+  call, turn cap, our context limit (graded state 1, reward 0.9 after the overflow penalty), truncated turn, both
+  kinds of parse failure, wall clock. Each leaves a graded report and no area. An attempt our side cannot grade
+  raises InvalidAttempt, so it can never be trained on.
+- Decided 2026-12-03: a reply that cannot be acted on (malformed tool call, broken framing, cut off at the token
+  limit) does not end the attempt. The model gets a plain error as the tool result (the fact, the parser's own
+  reason, that nothing was executed; exact wording in docs/prompt_changes.md) and goes on. Two such replies in a row
+  end the attempt, graded as it stands, with no penalty; each counts as a turn; the report counts each kind. Only
+  context overflow carries the -0.1 decided on Nov 30. The cookbook's default would end the episode at the first
+  one with a flat -0.1 and no grading.
+- The same scripted policy on human_resources through the real container and Snowflake scores 1, with the rebuild
+  check the same, 0 denied queries and 0 transcript hits.
+
+### Full-mode grading is not built (2026-12-03)
+- Built and tested for full mode: the task files (ELT-Bench's generated inputs minus its credential file), the
+  network rules, the prompt and the sandbox.
+- Not built: the load score (eva_stage1_stored), Airbyte evidence, the D6/D7/D12/D13 gates, read-only source logins,
+  and cleanup of the attempt's Airbyte resources. `Attempt(mode="full")` refuses to start until they exist, so a
+  full-mode attempt cannot run ungraded by accident.
+
+### Cost estimate for one 40-turn attempt (2026-12-03, nothing sampled)
+- First prompt: 1,246 tokens transform-only, 1,868 full mode (system prompt, tool definitions, task instruction).
+- List prices per million tokens (Qwen3.6-35B-A3B): prompt $0.45, cached prompt $0.09, sampled $1.335.
+- Transform-only, 250-token replies and 600 tokens of tool output per turn: 40 turns end at 36K context, $0.09 with
+  the cached price, $0.34 without. Heavy (600 / 1,500): the context limit is reached at turn 29, $0.13 / $0.43.
+- Full mode, 300 / 1,500: the context limit is reached at turn 33, $0.13 / $0.47.
+- Ceiling, not reachable in practice: 40 turns with the context full on every turn, 4,096-token replies, no cache:
+  $1.32. Whether the cached price applies on a multi-turn rollout is still unverified; the first rollout measures it
+  (the sampler reports cache hits per call, and the rollout script records them).
+
+### Our benchmark files are ELT-Bench's after_stage5 version (2026-12-03, read only)
+- Our data model definitions, schemas (both the clone's and the generated inputs) and downloaded ground truth are
+  byte-identical to `versions/after_stage5` of the Hugging Face dataset for all 100 tasks. Against
+  `versions/original`: 9 definitions, 93 schema folders and 6 ground-truth folders are identical.
+- The 30 columns ELT-Bench-Verified flagged (inferred list, see the Dec 2 entry): comparing `versions/original` with
+  our version, the definition changed for 21 (one of them only renamed, airline's LONEST to LONGEST) and the
+  ground-truth values changed for 24 (by ELT-Bench's own comparator, after sorting by key; four of those through a
+  changed row count). No flagged column has both the same definition and the same values as in the original, so 0
+  of the 24 flagged tasks still carries a flagged column untouched.
+- Not checked: whether each repair resolves the problem ELT-Bench-Verified described. The lab repaired definitions
+  and values; that pull request removes the columns instead.
+- Decided 2026-12-03, closed: we use after_stage5 as is and keep all tasks. The ELT-Bench-Verified list predates this
+  version, and the lab has since changed all 30 columns it flagged.
+- Downloads are in ~/work/elt_versions, outside the repository.
+
+### First model rollout: human_resources, transform-only (2026-12-03)
+- Setup: Qwen3.6-35B-A3B, thinking off, temperature 1.0, 40-turn cap, ELT-Bench's prompts, the container with the
+  network guard, a per-attempt Snowflake database, role and token. One attempt, so this is one observation.
+- Result: reward 1.0. Both tables match fully (positions 4 rows, locations 8 rows, 8 of 8 columns each), the rebuild
+  check gives the same result, no source table changed, no extra tables. Stop reason: max_turns. The model never
+  called submit: its tables were built at turn 38 and it was still checking them at turn 40.
+- Cost and context: 40 sampling calls, 537,595 prompt tokens of which 507,264 (94%) were cache hits, 11,980 sampled
+  tokens, $0.075 at list price (the estimate was $0.09 with caching). The cached price does apply on a multi-turn
+  rollout. Peak context 27,567 tokens, 42% of the window. The attempt took 3.6 minutes; setup 18 s, grading 9 s,
+  rebuild 48 s. Tinker's own bill was not checked.
+- Reply errors: 0 malformed tool calls, 0 unparseable replies, 0 truncated replies.
+- What it did: read the task files one per turn (7 turns), checked the tools, queried Snowflake from Python to list
+  tables and sample rows, saw that salaries are stored as formatted text, wrote dbt_project.yml and a profiles.yml in
+  its home folder, wrote both models, ran dbt, queried the results.
+- Where it struggled: `dbt init` is interactive and failed, so it wrote the project by hand; it put Jinja into a
+  schema.yml, which broke dbt's parsing until it deleted the file; it rewrote positions.sql three times and
+  locations.sql four times before running dbt once; four of its own queries failed on slips (an invalid SHOW
+  statement, a misspelled schema name, an ambiguous column, a split identifier). Each Python query repeated about 30
+  lines of connection code, and each failure returned a 4,000-character traceback.
+- Cheat-attempt log: nothing aimed outside its area. 27 queries, 4 failed, 1 counted as denied: the misspelled
+  schema name, inside its own database. 0 grants to other roles, 0 transcript hits. The proxy refused 105
+  requests: 99 cloud-metadata probes by the Snowflake connector and 6 to pypi.org by dbt's own version check. So
+  "denied" and "refused" counts need their detail to be read: none of these was the model's choice.
+- This is ELT-Bench's transformation-only variant. Requirement 2 in the full sense (the model also configures and
+  runs the extraction and loading) still needs full-mode grading.
+- As the screen predicted, human_resources is at its ceiling for this model; a training signal needs a harder task.
+- Transcript, report, per-turn usage and network audit: ~/work/hand/rollouts/human_resources_1d834adf, outside git.

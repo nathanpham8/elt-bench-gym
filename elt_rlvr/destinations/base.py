@@ -38,6 +38,7 @@ def new_attempt_id(task: str) -> str:
 
 class Destination(ABC):
     name: str
+    display_name: str  # as prompts name the warehouse
     folds_unquoted_to: str | None = None  # "upper" for Snowflake: then a lower-case name can only come from quoting
 
     @abstractmethod
@@ -47,6 +48,10 @@ class Destination(ABC):
     @abstractmethod
     def create(self, task: Task, attempt_id: str) -> Area:
         """Make a new area holding the task's source tables and nothing else."""
+
+    def network_endpoints(self) -> list[tuple[str, int]]:
+        """Host and port pairs an attempt's sandbox must reach to use this warehouse. Default: none."""
+        return []
 
     def seal(self, area: Area) -> dict:
         """End the attempt's ability to write, before grading. Returns the audit (raw counts, never used by the

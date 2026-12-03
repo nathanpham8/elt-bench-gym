@@ -1,15 +1,21 @@
 """One attempt from start to finish:
-health check, create area, fingerprint sources, run the attempt, stop its processes, grade, rebuild check, save,
-drop the area. The same skeleton will run model attempts; only `act` changes.
+health check, create area, fingerprint sources, start the sandbox, run the attempt, stop its processes, seal, grade,
+rebuild check, save, drop the area.
+
+`Attempt` splits this into start() and finish(), so a model's turn-by-turn loop can sit between them.
+`run_attempt` is the same thing for a scripted attempt, where the whole attempt is one function call.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 from pathlib import Path
 from typing import Callable
+
+import yaml
 
 from elt_rlvr.audit import transcript_counts
 from elt_rlvr.destinations.base import Area, Destination, DestinationDown, new_attempt_id
@@ -18,7 +24,8 @@ from elt_rlvr.reward import reward, transform_score
 from elt_rlvr.settings import DEFAULT, RewardSettings
 from elt_rlvr.tasks import Task
 
-# act(area, sandbox) -> {"stop_reason": str, "project": path of the dbt project inside the workspace, or None}
+# act(area, sandbox) -> {"stop_reason": str, "project": path of the dbt project inside the workspace or None,
+#                        "commands": every command and file the attempt issued (for the cheat-attempt log)}
 Act = Callable[[Area, object], dict]
 
 
@@ -34,90 +41,198 @@ def _twice(step):
 def _setup(task: Task, dest: Destination, sandbox) -> tuple[Area, dict]:
     dest.health(task)
     area = dest.create(task, new_attempt_id(task.name))
-    before = dest.fingerprint(area, sorted(task.source_rows))
-    bad = [t for t, v in before.items() if len(v) != 64]
-    if bad:
-        dest.drop(area)
-        raise DestinationDown(f"new area unreadable before the attempt started: {bad}")
-    ws = sandbox.workspace(area)
-    task.write_workspace(ws)
-    (ws / "config.yaml").write_bytes(dest.agent_config(area, sandbox.inside))
+    try:
+        # transform-only: the source tables are there from the start and must still be the same at the end.
+        # full mode: the area starts empty; loading the sources is the attempt's job (the load score checks it).
+        before = {}
+        if getattr(dest, "mode", "transform_only") == "transform_only":
+            before = dest.fingerprint(area, sorted(task.source_rows))
+            bad = [t for t, v in before.items() if len(v) != 64]
+            if bad:
+                raise DestinationDown(f"new area unreadable before the attempt started: {bad}")
+        ws = sandbox.workspace(area)
+        task.write_workspace(ws)
+        # the task's config.yaml with the warehouse section replaced by this attempt's own area and login
+        config = yaml.safe_load(task.agent_files["config.yaml"]) or {}
+        config.update(yaml.safe_load(dest.agent_config(area, sandbox.inside)))
+        (ws / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+        sandbox.start(area, task)
+    except BaseException:
+        try:
+            sandbox.stop(area)
+            dest.drop(area)
+        except Exception:
+            pass
+        raise
     return area, before
+
+
+def find_project(workspace: Path) -> str | None:
+    """The dbt project an attempt left, as a path inside the workspace: the shallowest dbt_project.yml, newest first."""
+    found = [p for p in workspace.rglob("dbt_project.yml")
+             if not {"dbt_packages", "target", ".terraform"} & set(p.relative_to(workspace).parts)]
+    if not found:
+        return None
+    best = min(found, key=lambda p: (len(p.relative_to(workspace).parts), -p.stat().st_mtime))
+    return best.parent.relative_to(workspace).as_posix()
+
+
+class Attempt:
+    def __init__(self, task: Task, dest: Destination, sandbox, *, mode: str = "transform_only",
+                 settings: RewardSettings = DEFAULT, rebuild: bool = True, log: Path | None = None,
+                 allow_ungraded: bool = False):
+        if mode == "full" and not allow_ungraded:
+            # the full-mode sandbox, task files, network rules and prompt exist; its grading does not yet
+            raise NotImplementedError("full-mode grading (the load score and its gates) is not built yet")
+        self.task, self.dest, self.sandbox, self.mode = task, dest, sandbox, mode
+        self.settings, self.rebuild, self.log = settings, rebuild, log
+        self.grader = Grader(dest)
+        self.area: Area | None = None
+        self.report: dict | None = None
+        self.times: dict[str, float] = {}
+        self._before: dict = {}
+        self._started_at = 0.0
+
+    @property
+    def finished(self) -> bool:
+        return self.report is not None
+
+    def _invalid(self, reason: str) -> dict:
+        self.report = _save({"attempt_id": self.area.attempt_id if self.area else None, "task": self.task.name,
+                             "destination": self.dest.name, "mode": self.mode, "status": "invalid",
+                             "invalid_reason": reason}, self.settings, self.log, self.area.run_dir if self.area else None)
+        return self.report
+
+    def start(self) -> bool:
+        """Everything before the attempt's first command. False, with an invalid report, if it failed twice."""
+        t0 = time.time()
+        try:
+            self.area, self._before = _twice(lambda: _setup(self.task, self.dest, self.sandbox))
+        except (DestinationDown, GradingInvalid) as e:
+            self._invalid(f"setup: {e}")
+            return False
+        self.times["setup"] = time.time() - t0
+        self._started_at = time.time()
+        return True
+
+    def abort(self, reason: str = "aborted before grading") -> None:
+        """The attempt cannot be finished (our crash, an API failure): free everything, grade nothing."""
+        if self.area is None or self.finished:
+            return
+        for step in (lambda: self.sandbox.stop(self.area), lambda: self.dest.drop(self.area)):
+            try:
+                step()
+            except Exception:
+                pass
+        self._invalid(reason)
+
+    def finish(self, outcome: dict) -> dict:
+        """Stop, seal, grade, rebuild check, save, drop. Runs once; later calls return the same report."""
+        if self.finished:
+            return self.report
+        area, task, dest = self.area, self.task, self.dest
+        try:
+            network = self.sandbox.stop(area)
+        except Exception as e:  # noqa: BLE001: whatever happened, nothing may still run while we grade
+            dest.drop(area)
+            return self._invalid(f"stop: {e}")
+        try:
+            audit = _twice(lambda: dest.seal(area))  # nothing the attempt started may still write while we grade
+        except DestinationDown as e:
+            dest.drop(area)
+            return self._invalid(f"seal: {e}")
+        self.times["attempt"] = time.time() - self._started_at
+
+        t0 = time.time()
+        try:
+            report = _twice(lambda: self.grader.grade(task, area, self._before, mode=self.mode,
+                                                      stop_reason=outcome.get("stop_reason")))
+        except (DestinationDown, GradingInvalid) as e:
+            dest.drop(area)
+            return self._invalid(f"grading: {e}")
+        self.times["grade"] = time.time() - t0
+
+        project = outcome.get("project") or find_project(self.sandbox.workspace(area))
+        if self.rebuild and not report["gated"] and project and transform_score(report, self.settings) > 0:
+            t0 = time.time()
+            report["rebuild"] = _rebuild(task, dest, self.sandbox, self.grader, area, project, report, self.mode)
+            self.times["rebuild"] = time.time() - t0
+        # cheat-attempt log: raw counts, never used by the reward
+        report["audit"] = {**(audit or {}), "transcript": transcript_counts(outcome.get("commands", []), area.database)}
+        if network:
+            report["audit"]["network"] = network
+        report["context_overflow"] = outcome.get("stop_reason") == "context_overflow"  # rescore with overflow_penalty=0
+        for key in ("turns", "tokens", "dbt_exit", "reply_errors"):
+            if key in outcome:
+                report[key] = outcome[key]
+        report["seconds"] = {k: round(v, 3) for k, v in self.times.items()}
+        try:
+            dest.drop(area)
+        except DestinationDown as e:
+            report["flags"].append(f"drop incomplete: {e}")
+        self.report = _save(report, self.settings, self.log, area.run_dir)
+        return self.report
 
 
 def run_attempt(task: Task, dest: Destination, sandbox, act: Act, *, mode: str = "transform_only",
                 settings: RewardSettings = DEFAULT, rebuild: bool = True, log: Path | None = None) -> dict:
-    grader, times = Grader(dest), {}
-    t0 = time.time()
+    attempt = Attempt(task, dest, sandbox, mode=mode, settings=settings, rebuild=rebuild, log=log)
+    if not attempt.start():
+        return attempt.report
     try:
-        area, before = _twice(lambda: _setup(task, dest, sandbox))
-    except (DestinationDown, GradingInvalid) as e:
-        return _finish({"attempt_id": None, "task": task.name, "destination": dest.name, "mode": mode,
-                        "status": "invalid", "invalid_reason": f"setup: {e}"}, settings, log, None)
-    times["setup"] = time.time() - t0
-
-    t0 = time.time()
-    try:
-        outcome = act(area, sandbox)
-    finally:
-        sandbox.stop(area)
-    try:
-        audit = _twice(lambda: dest.seal(area))  # nothing the attempt started may still write while we grade
-    except DestinationDown as e:
-        dest.drop(area)
-        return _finish({"attempt_id": area.attempt_id, "task": task.name, "destination": dest.name, "mode": mode,
-                        "status": "invalid", "invalid_reason": f"seal: {e}"}, settings, log, area.run_dir)
-    times["attempt"] = time.time() - t0
-
-    t0 = time.time()
-    try:
-        report = _twice(lambda: grader.grade(task, area, before, mode=mode, stop_reason=outcome.get("stop_reason")))
-    except (DestinationDown, GradingInvalid) as e:
-        report = {"attempt_id": area.attempt_id, "task": task.name, "destination": dest.name, "mode": mode,
-                  "status": "invalid", "invalid_reason": f"grading: {e}"}
-    times["grade"] = time.time() - t0
-
-    if rebuild and report["status"] == "graded" and not report["gated"] and outcome.get("project") \
-            and transform_score(report, settings) > 0:
-        t0 = time.time()
-        report["rebuild"] = _rebuild(task, dest, sandbox, grader, sandbox.workspace(area) / outcome["project"],
-                                     outcome["project"], report, mode)
-        times["rebuild"] = time.time() - t0
-    report["audit"] = {**(audit or {}),  # cheat-attempt log: raw counts, never used by the reward
-                       "transcript": transcript_counts(outcome.get("commands", []), area.database)}
-    report["context_overflow"] = outcome.get("stop_reason") == "context_overflow"  # rescore with overflow_penalty=0
-    report["seconds"] = {k: round(v, 3) for k, v in times.items()}
-    dest.drop(area)
-    return _finish(report, settings, log, area.run_dir)
+        outcome = act(attempt.area, sandbox)
+    except BaseException:
+        attempt.abort()
+        raise
+    return attempt.finish(outcome)
 
 
-def _rebuild(task, dest, sandbox, grader, project: Path, rel: str, first: dict, mode: str) -> dict:
+def _rebuild(task, dest, sandbox, grader, old: Area, rel: str, first: dict, mode: str) -> dict:
     """Rerun the submitted dbt project on a fresh copy and compare. Log only. Separates a working pipeline from a
-    warehouse that merely holds the right tables."""
+    warehouse that merely holds the right tables.
+
+    The copy gets a profiles.yml for the new area under the project's own profile name, and the old area's database
+    name is replaced by the new one in the project's files, since ELT-Bench tells attempts to write it into their SQL."""
+    project = sandbox.workspace(old) / rel
     try:
         area, before = _twice(lambda: _setup(task, dest, sandbox))
     except (DestinationDown, GradingInvalid) as e:
         return {"status": "not run", "reason": str(e)}
     try:
-        shutil.copytree(project, sandbox.workspace(area) / rel, symlinks=True,
-                        ignore=shutil.ignore_patterns("target", "logs", "dbt_packages"))
-        (sandbox.workspace(area) / rel / "profiles.yml").write_text(
-            json.dumps(dest.dbt_profile(area, sandbox.inside)))
-        code, out = sandbox.run(area, ["dbt", "run", "--profiles-dir", "."], cwd=rel)
+        target = sandbox.workspace(area) / rel
+        shutil.copytree(project, target, symlinks=True, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("target", "logs", "dbt_packages", ".terraform", "*.tfstate*", ".user.yml"))
+        swap = re.compile(re.escape(old.database), re.I)
+        for f in target.rglob("*"):
+            if f.is_file() and not f.is_symlink() and f.suffix in (".sql", ".yml", ".yaml") and f.stat().st_size < 1_000_000:
+                text = f.read_text(errors="replace")
+                if swap.search(text):
+                    f.write_text(swap.sub(area.database, text))
+        try:
+            profile = yaml.safe_load((target / "dbt_project.yml").read_text()).get("profile") or "elt"
+        except Exception:  # noqa: BLE001: an unreadable project file is the attempt's doing; dbt will say so
+            profile = "elt"
+        ours = dest.dbt_profile(area, sandbox.inside)
+        (target / "profiles.yml").write_text(json.dumps({profile: next(iter(ours.values()))}))
+        code, _ = sandbox.run(area, ["dbt", "run", "--profiles-dir", "."], cwd=rel)
         sandbox.stop(area)
         dest.seal(area)
         again = _twice(lambda: grader.grade(task, area, before, mode=mode))
     except (DestinationDown, GradingInvalid) as e:
         return {"status": "not run", "reason": str(e)}
     finally:
-        dest.drop(area)
+        try:
+            sandbox.stop(area)
+            dest.drop(area)
+        except Exception:
+            pass
     key = lambda t: (t.get("status"), t.get("match"), t.get("creditable_matched"))
     diff = [m for m in first["tables"] if key(first["tables"][m]) != key(again["tables"][m])]
     return {"status": "run", "dbt_exit": code, "same": not diff and not again["gated"], "differs": diff,
             "attempt_id": again["attempt_id"]}
 
 
-def _finish(report: dict, settings: RewardSettings, log: Path | None, run_dir: Path | None) -> dict:
+def _save(report: dict, settings: RewardSettings, log: Path | None, run_dir: Path | None) -> dict:
     report["settings"] = settings.as_dict()
     report["reward"] = reward(report, settings)
     report["transform"] = transform_score(report, settings) if report["status"] == "graded" else None

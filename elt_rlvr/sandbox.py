@@ -35,6 +35,12 @@ class LocalSandbox:
     def workspace(self, area: Area) -> Path:
         return area.run_dir / "workspace"
 
+    def start(self, area: Area, task=None) -> None:
+        (self.workspace(area) / "elt").mkdir(parents=True, exist_ok=True)
+
+    def session(self, area: Area) -> "LocalSession":
+        return LocalSession(self, area)
+
     def run(self, area: Area, argv: list[str], cwd: str = ".", timeout: float = 300) -> tuple[int, str]:
         exe = Path(sys.executable).parent / argv[0]
         argv = [str(exe) if exe.exists() else argv[0], *argv[1:]]
@@ -58,6 +64,55 @@ class LocalSandbox:
                 pass
 
 
+class LocalSession:
+    """The tools' view of a LocalSandbox: commands run as plain processes in the workspace folder, where the
+    container would have /workspace. No isolation; for the credential-free test of the attempt loop."""
+
+    def __init__(self, sandbox: LocalSandbox, area: Area):
+        self._sandbox, self._area = sandbox, area
+        self.sandbox_id = f"local-{area.attempt_id}"
+
+    def _host(self, path: str) -> str:
+        return path.replace("/workspace", str(self._sandbox.workspace(self._area)))
+
+    async def send_heartbeat(self, timeout: int = 30) -> None:
+        return None
+
+    async def run_command(self, command: str, workdir: str | None = None, timeout: int = 600,
+                          max_output_bytes: int | None = None):
+        import asyncio
+
+        from elt_rlvr.sandbox_docker import OUTPUT_CAP, CommandResult, run_capped
+        env = {**os.environ, **DBT_ENV, "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}"}
+        code, text, timed_out = await asyncio.to_thread(
+            run_capped, ["bash", "-c", self._host(command)], max_output_bytes or OUTPUT_CAP, timeout,
+            None, self._host(workdir or "/workspace"), env, True,
+            self._sandbox._groups.setdefault(self._area.attempt_id, []).append)
+        if timed_out:
+            text += f"\n[command stopped after the {timeout} second limit]"
+        return CommandResult(text, "", code)
+
+    async def write_file(self, path: str, content, executable: bool = False, timeout: int = 60):
+        from elt_rlvr.sandbox_docker import CommandResult, inside_writable
+        try:
+            out = Path(self._host(inside_writable(path)))
+        except ValueError as e:
+            return CommandResult(str(e), "", 1)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(content.encode() if isinstance(content, str) else content)
+        return CommandResult("", "", 0)
+
+    async def read_file(self, path: str, max_bytes: int | None = None, timeout: int = 60):
+        from elt_rlvr.sandbox_docker import CommandResult
+        try:
+            return CommandResult(Path(self._host(path)).read_bytes()[:max_bytes].decode("utf-8", "replace"), "", 0)
+        except OSError as e:
+            return CommandResult(str(e), "", 1)
+
+    async def cleanup(self) -> None:
+        self._sandbox.stop(self._area)
+
+
 class DockerSandbox:
     inside = True
     IMAGE = "elt-rlvr-attempt:local"
@@ -70,6 +125,9 @@ class DockerSandbox:
 
     def workspace(self, area: Area) -> Path:
         return area.run_dir / "workspace"
+
+    def start(self, area: Area, task=None) -> None:
+        return None  # one container per command: nothing to start
 
     def run(self, area: Area, argv: list[str], cwd: str = ".", timeout: float = 300) -> tuple[int, str]:
         mounts = [f"{self.workspace(area)}:/workspace"]

@@ -42,6 +42,7 @@ def _s(text) -> str:
 
 class DuckDBDestination(Destination):
     name = "duckdb"
+    display_name = "DuckDB"
 
     def __init__(self, runs: Path = REPO / "runs", read_seconds: float = 30, max_rows: int = 1_000_000,
                  max_bytes: int = 2 * 1024**3, min_free_bytes: int = 1024**3):

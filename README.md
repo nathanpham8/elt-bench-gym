@@ -68,6 +68,26 @@ Each attempt's report is saved as `runs/<attempt id>/report.json`, with one line
 The reports hold raw counts, so `elt_rlvr.reward.recompute(runs, RewardSettings(...))` gives the rewards under other
 settings without rerunning anything.
 
+## Snowflake attempts and the model loop (credentialed)
+
+Needs a Snowflake account set up as in `docs/findings.md`, ELT-Bench's services running, and `ELT_BENCH_DIR` pointing
+at an ELT-Bench checkout with its generated `inputs/` and downloaded ground truth.
+
+```bash
+# the task image: ELT-Bench's own Dockerfiles, unchanged
+docker build -t elt-swe third_party/ELT-Bench/agents/SWE-agent/docker/elt-swe
+docker build --build-arg BASE_IMAGE=elt-swe -f third_party/ELT-Bench/agents/common/offline-deps.Dockerfile \
+  -t elt-swe:restricted third_party/ELT-Bench/agents/common
+python3.11 -m venv .venv-tinker && .venv-tinker/bin/pip install -r requirements-tinker.txt
+.venv-tinker/bin/python -m pytest tests                                  # everything, about 25 minutes
+.venv-tinker/bin/python scripts/run_rollout.py --task human_resources --dry-run   # the exact prompt, no sampling
+```
+
+Each attempt gets its own Snowflake database, role and one-day token, and its own container: ELT-Bench's task image
+behind ELT-Bench's network guard, which lets it reach Snowflake (and in full mode Airbyte and the task's sources) and
+nothing else. The model loop is tinker-cookbook's tool-using environment with ELT-Bench's prompts
+(`docs/prompt_changes.md` lists the five changes). Full-mode grading is not built yet.
+
 ## Repository layout
 
 - `elt_rlvr/`: the environment

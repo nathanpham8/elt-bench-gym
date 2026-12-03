@@ -47,3 +47,22 @@ Grader, reward and local test (built 2026-12-02)
   workspace and warehouse folder: also proves isolation). Same test, `--docker` flag.
 - Versions: the local environment uses the official evaluation run's pandas 3.0.6 and numpy 1.26.4, so the comparator
   behaves as it did there.
+
+Model attempts (built 2026-12-03)
+- Sandbox (elt_rlvr/sandbox_docker.py): ELT-Bench's task image and its network guard, reused unchanged. Our own
+  allow-list builder (elt_rlvr/network.py) reuses ELT-Bench's endpoint discovery, without the model API and without
+  flat-file hosts.
+- Tools (elt_rlvr/tools.py): bash, write_file (under /workspace/elt only), submit, on the cookbook's @tool and
+  ToolResult. Output is plain text: exit code, then stdout and stderr merged, capped at 16 KB keeping the first and
+  last half. One 10-minute limit per command.
+- Prompts (elt_rlvr/prompts.py): ELT-Bench's Claude-runner prompts read from the pinned clone. Five exact
+  replacements, listed in docs/prompt_changes.md and checked by a test.
+- Loop (elt_rlvr/env.py): the cookbook's AgentToolMessageEnv and EnvFromMessageEnv, subclassed so that every
+  ending is graded, and so that a reply that cannot be acted on gets a plain error result instead of ending the
+  attempt (two in a row end it, graded, no penalty). The prompt says nothing about grading or the reward. Qwen3.6-35B-A3B, renderer qwen3_5_disable_thinking, 40 turns, 4,096 tokens per turn, 65,536
+  context, 30 minutes. Tool calls of one turn run in order. Earlier turns are never edited or dropped.
+- Attempt (elt_rlvr/episode.py): start() and finish() around the loop; finish() runs once. The rebuild check writes
+  profiles.yml under the project's own profile name and replaces the old database name in the copied project.
+- scripts/run_rollout.py runs one attempt; --dry-run prints the exact prompt and its token count without sampling.
+- Environments: requirements-local.txt (credential-free test), requirements-snowflake.txt (credentialed tests),
+  requirements-tinker.txt (model attempts; adds Tinker, the cookbook at a fixed commit and CPU torch).

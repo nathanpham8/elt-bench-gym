@@ -17,7 +17,6 @@ import time
 import importlib.util
 import json
 import os
-import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,16 +38,13 @@ def _lit(text: str) -> str:
 
 
 def _warehouse_module():
-    path = elt_bench_dir() / "agents/common/warehouse.py"
-    spec = importlib.util.spec_from_file_location("elt_bench_warehouse", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # dataclasses look the module up while it loads
-    spec.loader.exec_module(module)
-    return module
+    from elt_rlvr.elt_bench import common
+    return common("warehouse")
 
 
 class SnowflakeDestination(Destination):
     name = "snowflake"
+    display_name = "Snowflake"
     folds_unquoted_to = "upper"
     TOKEN_CAP = 15  # Snowflake's limit of programmatic access tokens per user
     issue_with_secondary = False  # key-pair test 2026-12-02: issuing as the attempt role works without them
@@ -79,6 +75,10 @@ class SnowflakeDestination(Destination):
         """database, schema, role, token name"""
         db = f"ATTEMPT_{area.attempt_id}".upper()
         return db, area.task.upper(), f"{db}_ROLE", f"{db}_TOKEN"
+
+    def network_endpoints(self) -> list[tuple[str, int]]:
+        from elt_rlvr.network import snowflake_endpoints
+        return snowflake_endpoints(self.login)
 
     # ---- connections
 
