@@ -220,7 +220,7 @@ def build_env(attempt: Attempt, renderer: Renderer, limits: Limits = Limits()) -
     tools = EltTools(sandbox.session(area))
     guarded = getattr(sandbox, "enforces_network", False)  # the container sandbox: its network guard is on
     system = prompts.system_prompt(
-        attempt.mode, dest, container=sandbox.name(area) if guarded else f"local-{area.attempt_id}",
+        attempt.mode, dest, container=sandbox.name(area) if hasattr(sandbox, "name") else f"local-{area.attempt_id}",
         image=getattr(sandbox, "image", "none"), network="elt-docker_elt_network" if guarded else None)
     prefix = renderer.create_conversation_prefix_with_tools(tools=[t.to_spec() for t in tools.tools], system_prompt=system)
     initial = prefix + [{"role": "user", "content": prompts.user_prompt(attempt.mode, dest, attempt.task.name)}]

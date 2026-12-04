@@ -75,7 +75,7 @@ async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--task", default="human_resources")
     ap.add_argument("--mode", default="transform_only", choices=["transform_only"])  # full mode runs one at a time
-    ap.add_argument("--kind", default="snowflake", choices=["snowflake", "local"])
+    ap.add_argument("--kind", default="snowflake", choices=["snowflake", "local", "local_container"])
     ap.add_argument("--group-size", type=int, default=8)
     ap.add_argument("--max-turns", type=int, default=Limits().max_turns)
     ap.add_argument("--wall-clock-minutes", type=float, default=Limits().wall_clock_seconds / 60)

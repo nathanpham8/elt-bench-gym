@@ -16,7 +16,8 @@ and dropped groups, training metrics, sampler path before and after, every attem
 folder beside it, and cookbook/ (the loop's metrics, checkpoints list, log and rollout exports). Known secret values
 are replaced by value in all of it.
 
-Needs requirements-tinker.txt, TINKER_API_KEY in .env, and what the backend needs (docs/isolation.md).
+Needs requirements-tinker.txt, TINKER_API_KEY in the environment or in .env, and what the backend needs
+(docs/isolation.md; for --kind local_container only Docker).
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ def main() -> int:
     ap.add_argument("--max-turns", type=int, default=d.max_turns, help="turn cap per attempt")
     ap.add_argument("--wall-clock-minutes", type=float, default=d.wall_clock_minutes, help="time cap per attempt")
     ap.add_argument("--task", default=d.task)
-    ap.add_argument("--kind", default=d.kind, choices=["snowflake", "local"])
+    ap.add_argument("--kind", default=d.kind, choices=["snowflake", "local", "local_container"])
     ap.add_argument("--isolation", default=d.isolation, choices=ISOLATION,
                     help="Snowflake only. per_attempt (default here): a role and a token per attempt. shared: "
                          "ELT-Bench's stock logins; attempts in a group can reach each other (docs/isolation.md)")
@@ -65,6 +66,9 @@ def main() -> int:
     ap.add_argument("--max-training-dollars", type=float, default=d.max_training_dollars,
                     help="stop before the training step if one group's training examples would cost more than this "
                          "at list price (0: no limit)")
+    ap.add_argument("--max-group-dollars", type=float, default=0,
+                    help="stop before the training step if sampling one group plus training on it would cost more "
+                         "than this at list price (0: no limit)")
     ap.add_argument("--print-rollouts", action="store_true", help="let the loop log the full text of sampled attempts")
     ap.add_argument("--resume", action="store_true", help="continue a run that already has checkpoints in --out")
     ap.add_argument("--dry-run", action="store_true", help="build the settings and print them; no Tinker call")
@@ -75,13 +79,14 @@ def main() -> int:
         agent_password_key=args.agent_password_key, group_size=args.group_size, groups_per_batch=args.groups_per_batch,
         batches=args.batches, max_turns=args.max_turns, wall_clock_minutes=args.wall_clock_minutes,
         learning_rate=args.learning_rate, remove_constant_reward_groups=args.remove_constant_reward_groups,
-        max_training_dollars=args.max_training_dollars or None,
+        max_training_dollars=args.max_training_dollars or None, max_group_dollars=args.max_group_dollars or None,
         print_rollouts=args.print_rollouts)
     train.check_out(Path(run.out), args.resume)
     config = train.config(run)
     if args.dry_run:
         dataset, _ = asyncio.run(config.dataset_builder())
-        print(json.dumps({**asdict(run), "model": config.model_name, "renderer": config.renderer_name,
+        shown = {**asdict(run), "isolation": run.isolation if run.kind == "snowflake" else "not_applicable"}
+        print(json.dumps({**shown, "model": config.model_name, "renderer": config.renderer_name,
                           "loss_fn": config.loss_fn, "lora_rank": config.lora_rank, "learning_rate": config.learning_rate,
                           "max_tokens_per_turn": config.max_tokens, "temperature": config.temperature,
                           "rollout_strategy": type(config.effective_rollout_strategy()).__name__,

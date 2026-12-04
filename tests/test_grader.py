@@ -302,6 +302,14 @@ def test_known_secret_values_are_redacted_whatever_the_variable_is_called(tmp_pa
     assert redact.redact(json.dumps({"p": odd["PW"]}), odd) == '{"p": "<redacted:PW>"}'
     assert redact.redact("<td>pa&quot;ss&amp;word&lt;1&gt;</td>", odd) == "<td><redacted:PW></td>"
     # values handed to attempts are remembered for files other code writes later
+    # a second net, by shape: a token the attempt retyped with a mistake is not the known value any more
+    token = "eyJ" + "a1B2c3D4e5F6g7H8" * 2 + "." + "p9Q8r7S6t5U4v3W2" * 4 + "." + "x_Y-z0A1b2C3d4E5" * 5
+    mistyped = token[:-1]  # the attempt dropped one character
+    kept = redact.redact(f"password='{token}' and again '{mistyped}'", {"cfg.password": token})
+    assert kept == "password='<redacted:cfg.password>' and again '<redacted:token-shaped>'"
+    assert redact.redact("eyJhbGciOi is short, a.b.c is not a token", {}) == "eyJhbGciOi is short, a.b.c is not a token"
+    (tmp_path / "shape.txt").write_text(f"export P={mistyped}\n")
+    assert redact.redact_tree(tmp_path, {}) == 1 and (tmp_path / "shape.txt").read_text() == "export P=<redacted:token-shaped>\n"
     redact.remember({"attempt1:snowflake.config.password": "attempt-token-0001"})
     assert "attempt-token-0001" in redact.everything().values()
     redact.SEEN.clear()
@@ -322,3 +330,22 @@ def test_text_is_held_the_same_way_with_or_without_pyarrow():
     assert pd.get_option("mode.string_storage") == "python"
     frame = pd.read_csv(io.StringIO("a,b\nx,1\n,2\n"), dtype=str)
     assert frame["a"].dtype.storage == "python" and pd.Series(["x"]).dtype.storage == "python"
+
+
+def test_report_names_the_creditable_columns_and_says_whether_the_keys_match(tmp_path):
+    from elt_rlvr.reward import reward
+    from elt_rlvr.settings import RewardSettings
+    gold = pd.DataFrame({"k": ["1", "2", "3", "4"], "n": ["10", "10", "10", "7"], "t": ["a", "b", None, "d"]})
+    got = gold.assign(n=["10", "10", "11", "7"])
+    out = grader_module._compare(gold, got, ["k"], ["n", "t"])
+    assert out["creditable_columns"] == ["n", "t"] and out["key_columns_match"]
+    wrong_key = grader_module._compare(gold, gold.assign(k=["1", "2", "3", "5"]), ["k"], ["n", "t"])
+    assert not wrong_key["key_columns_match"]
+    # through a real attempt: the default reward is unchanged, and the cell setting reads the same report
+    dest = DuckDBDestination(tmp_path)
+    r = run_attempt(TASK, dest, LocalSandbox(dest), act_for("broken"), rebuild=False)
+    assert r["settings"]["cell_credit"] is False
+    for table in r["tables"].values():
+        assert len(table["creditable_columns"]) == table["creditable"] and table["key_columns_match"]
+    cell = reward(r, RewardSettings(cell_credit=True))
+    assert 0 < cell < 1

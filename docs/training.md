@@ -8,6 +8,13 @@ python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40   
 One batch is one RL step: a group of attempts at the task with the current weights, each graded by execution; the
 rewards centered within the group; one optimizer step on Tinker; new weights for the next batch.
 
+The same step without a warehouse account (a Tinker key and Docker only): the local task, each attempt in its own
+container with no network (`OfflineSandbox`, `tests/test_sandbox_offline.py`).
+
+```bash
+python scripts/train.py --out <folder outside git> --kind local_container --task wall_fasteners --batches 1 --max-turns 80
+```
+
 ## What is reused and what is ours
 
 Reused unchanged: `tinker_cookbook.rl.train.main` and everything under it. That is the batch loop, the rollouts
@@ -92,13 +99,20 @@ next prompt differently from how it was sampled, the loop starts a new example t
 context. Nothing is lost or trained twice, but training is billed per token, so a split costs money. An extra blank
 line before a closing tag is enough to cause one (shown in `tests/test_train_loop.py`).
 
-On the 8 saved attempts of 2026-12-03 every reply that could be checked (268 of 320; the others held a redacted
-token) came back with exactly its sampled length, so one example per attempt is what we expect. It is not yet
-verified on sampled tokens. Therefore:
+What real runs showed (2026-12-04, three batches on Tinker): an attempt became 2 to 6 examples, about 4 on average
+(30, 34 and 33 examples from 8 attempts). Each attempt's record lists the places (`splits`: the turn, the offset in
+the reply, and the text on both sides). In the 80-turn batch, 14 of 25 were a blank line the model put before a
+closing `</parameter>` tag, which the renderer drops when it writes the reply back. The other 11 were inside a reply
+whose text reads the same on both sides within the recorded window; their cause is not verified. Training cost $0.70,
+$0.67 and $0.94 per batch, about twice what one example per attempt would cost. Our earlier estimate (one example
+per attempt, from reply lengths in saved transcripts) was wrong: a reply can change and keep its length.
 
-- each attempt's record has `training_examples` and `training_tokens`, computed with the loop's own function;
-- `--max-training-dollars` (default 2.00 per group, at list price) stops the run before the training step if a
-  group's examples would cost more. The batch is then recorded as sampled and graded, not trained.
+Two limits stop a run before the training step. The batch is then recorded as sampled and graded, not trained.
+
+- `--max-training-dollars` (default 2.00 per group, at list price): the group's training examples alone.
+- `--max-group-dollars` (off by default): what sampling the group cost plus what training on it would cost.
+
+Each attempt's record has `training_examples` and `training_tokens`, computed with the loop's own function.
 
 ## Redaction
 
@@ -109,6 +123,10 @@ summaries, an HTML view, its log). So:
 - every log record has known secret values replaced before any handler sees it (console and `logs.log`);
 - the loop's full-text dump of sampled attempts is replaced by one line unless `--print-rollouts` is given;
 - every file under `<out>` has known secret values replaced when a batch's record is written and at the end.
+
+A model that retypes its token can mistype it, and the mistyped copy is not the known value (3 of 16 attempts in the
+first run). After the known values, whatever still has the shape of such a token is replaced as well
+(`<redacted:token-shaped>`).
 
 Between the moment the loop writes a batch's exports and the moment the next batch begins (or the run ends), those
 exports hold the text as sampled. The run folder must therefore be outside git; the command refuses a folder inside
@@ -136,6 +154,23 @@ These show that a batch reaches the optimizer step with the right data. They do 
 pyarrow 26 needs numpy 2 and fails to import, which breaks `tinker_cookbook.rl.train` (through `datasets`). pyarrow
 25.0.0 runs with numpy 1.x. With pyarrow importable, pandas would switch to Arrow-backed strings on its own, so
 `elt_rlvr/__init__.py` pins pandas' string storage to what the official evaluation had (Python objects).
+
+## First runs on Tinker (2026-12-04)
+
+human_resources, transform-only, a role and a token per attempt, group of 8, settings as in the table above.
+
+| Run | Batch | Rewards | Mean | Constant | Submitted | Examples | Training tokens | Cost |
+|---|---|---|---|---|---|---|---|---|
+| 40 turns | 1 | 0, 1, 0.5, 0, 0, 1, 0.679, 0 | 0.397 | no | 0 of 8 | 30 | 597,640 | $1.37 |
+| 40 turns | 2 | 1, 1, 0.5, 0.5, 0, 0.714, 0.357, 0 | 0.509 | no | 0 of 8 | 34 | 568,075 | $1.25 |
+| 80 turns | 1 | 1, 1, 1, 1, 1, 1, 1, 1 | 1 | yes | 8 of 8 | 33 | 799,758 | $2.19 |
+
+- Both 40-turn batches reached the optimizer step with execution-derived rewards and non-zero advantages. Batch 2
+  sampled from the path batch 1 saved. The sampler and the trainer agreed on every sampled token (KL 0, mismatch 0).
+- At 40 turns every attempt ended at the turn cap; at 80 turns every attempt submitted (turns 43 to 70) and scored 1.
+  On this task the 40-turn reward is largely decided by the cap, and the 80-turn group is constant: no signal.
+- Two batches are not evidence of learning either way. The second mean is one draw of 8 from a distribution whose
+  spread is this wide at a fixed policy.
 
 ## Not done
 

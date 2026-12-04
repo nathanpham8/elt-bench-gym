@@ -6,7 +6,7 @@
 --dry-run starts a real attempt (warehouse area, container, network guard), prints the exact prompt the model would
 get and its length in tokens, then frees everything without sampling.
 
-Needs requirements-tinker.txt, TINKER_API_KEY in .env (not for --dry-run), and for the snowflake backend the
+Needs requirements-tinker.txt, TINKER_API_KEY in the environment or in .env (not for --dry-run), and for the snowflake backend the
 Snowflake login, the task image and ELT-Bench with inputs and ground truth (ELT_BENCH_DIR).
 Reuses tinker-cookbook's TinkerTokenCompleter and do_single_rollout for the sampling loop.
 """
@@ -53,7 +53,9 @@ class Counting(TokenCompleter):
 
 
 def load_env_file() -> None:
-    for line in (REPO / ".env").read_text().splitlines():
+    """Values from .env, if there is one; what is already in the environment wins."""
+    path = REPO / ".env"
+    for line in path.read_text().splitlines() if path.is_file() else []:
         if "=" in line and not line.lstrip().startswith("#"):
             k, v = line.strip().split("=", 1)
             os.environ.setdefault(k, v.strip().strip('"').strip("'"))
@@ -63,7 +65,7 @@ async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--task", default="human_resources")
     ap.add_argument("--mode", default="transform_only", choices=["transform_only", "full"])
-    ap.add_argument("--backend", default="snowflake", choices=["snowflake", "local"])
+    ap.add_argument("--backend", default="snowflake", choices=["snowflake", "local", "local_container"])
     ap.add_argument("--max-turns", type=int, default=Limits().max_turns)
     ap.add_argument("--wall-clock-minutes", type=float, default=Limits().wall_clock_seconds / 60)
     ap.add_argument("--runs", type=Path, default=REPO / "runs")

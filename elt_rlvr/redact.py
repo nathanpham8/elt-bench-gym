@@ -1,5 +1,9 @@
 """Redaction by value. Known secret values are replaced wherever they appear, whatever the variable is called.
 
+A second net, by shape: a model that retypes its warehouse token can mistype it, and the mistyped copy is no longer
+the known value (seen on 2026-12-04: 3 of 16 attempts). Whatever still looks like such a token after the values are
+replaced (three base64url parts, the first starting with "eyJ") is replaced too.
+
 Known secrets: the values in .env (both Snowflake tokens, the Tinker key), and every password, token, secret or key
 in the config.yaml an attempt is given (its own Snowflake token, the Airbyte password, its source login).
 The attempt itself must see the real values while it runs; what we print or keep afterwards must not hold them.
@@ -89,27 +93,33 @@ def _ordered(secrets: dict[str, str]) -> list[tuple[str, str]]:
     return sorted(((name, value) for value, name in by_value.items()), key=lambda nv: -len(nv[1]))
 
 
+TOKEN_SHAPED = r"eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"
+SHAPE_MARKER = "<redacted:token-shaped>"
+_TOKEN_TEXT, _TOKEN_BYTES = re.compile(TOKEN_SHAPED), re.compile(TOKEN_SHAPED.encode())
+
+
 def redact(text: str, secrets: dict[str, str]) -> str:
     for name, value in _ordered(secrets):
         text = text.replace(value, f"<redacted:{name}>")
-    return text
+    return _TOKEN_TEXT.sub(SHAPE_MARKER, text)
 
 
 def redact_tree(folder: Path, secrets: dict[str, str], max_bytes: int = 50_000_000) -> int:
     """Replace known secret values in every file under folder. Returns how many files were changed."""
     values = [(f"<redacted:{n}>".encode(), v.encode()) for n, v in _ordered(secrets)]
     changed = 0
-    if not values or not Path(folder).is_dir():
+    if not Path(folder).is_dir():
         return 0
     for path in Path(folder).rglob("*"):
         try:
             if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
                 continue
             data = path.read_bytes()
-            if not any(v in data for _, v in values):
+            if not any(v in data for _, v in values) and not _TOKEN_BYTES.search(data):
                 continue
             for marker, value in values:
                 data = data.replace(value, marker)
+            data = _TOKEN_BYTES.sub(SHAPE_MARKER.encode(), data)
             path.write_bytes(data)
             changed += 1
         except OSError:

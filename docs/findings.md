@@ -545,3 +545,48 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
 - `EltEnvGroupBuilder` now frees every attempt it ever started, not only the last group: the cookbook's retry
   strategies call `make_envs` again on the same builder. We still run fail-fast.
 
+
+### Step 4 on Tinker: first RL steps (2026-12-04)
+- Expected (written before the run): at 40 turns, 2 to 5 of 8 attempts score 1 in batch 1; batch 2's mean is not
+  evidence of learning either way; at 80 turns, 6 to 8 of 8 score 1.
+- Saw, 40 turns, 2 batches (human_resources, transform-only, a role and a token per attempt): batch 1 rewards
+  0, 1, 0.5, 0, 0, 1, 0.679, 0 (2 of 8 score 1, mean 0.397); batch 2, sampled from the weights batch 1 saved:
+  1, 1, 0.5, 0.5, 0, 0.714, 0.357, 0 (mean 0.509). Neither group constant. All 16 attempts ended at the turn cap
+  and none called submit. Sampler and trainer agreed on every sampled token (KL 0).
+- Saw, 80 turns, 1 batch: 8 of 8 score 1, all 8 submitted (turns 43 to 70). A constant group: every advantage 0.
+  The loop trained on it anyway, as documented, and it was reported in the log, the record and the summary.
+- What this shows: the recipe reaches Tinker's optimizer step with execution-derived rewards, twice in a row, with
+  the second batch sampling from updated weights. What it does not show: learning. On this task the 40-turn reward
+  is decided mostly by the cap and the 80-turn group has no signal. The pilot needs a harder task.
+- Expected one training example per attempt. Saw 2 to 6 (30, 34 and 33 examples per group), so training cost about
+  twice the estimate. Changed: each attempt's record lists where its examples split and the text on both sides.
+  In the 80-turn batch 14 of 25 splits were a blank line before a closing parameter tag, dropped by the renderer
+  when it writes the reply back; the other 11 are not explained yet.
+- Expected redaction by value to be enough. Saw models retype their token with a mistake (3 of 16 attempts), which
+  is no longer the known value. Changed: a second net replaces whatever still has the shape of such a token.
+- Rebuild check: "differs" for 8 of 10 credited attempts at 40 turns and 2 of 8 at 80 turns. The honest reasons
+  seen: profiles that read environment variables set only in the attempt's shell, a dbt package that the copy
+  leaves out, one compilation error on the fresh copy. The check stays log-only; it is too strict to gate on as is.
+
+### Offline container for model attempts on the local task (2026-12-04)
+- The plain-process sandbox runs commands on the host, where the answer key is readable. Fine for scripted attempts,
+  not for a model. Built: `OfflineSandbox`, a long-lived container with no network, a read-only root, read-only
+  task files and the attempt's own warehouse file (`--kind local_container`). The same secrecy tests as the
+  Snowflake sandbox, plus a search by content: no line of the answer key or of the solution is anywhere inside.
+- One test was wrong before it was right: `find / -xdev` does not look inside mounts, so it could not have found a
+  neighbour's warehouse file even if it were there. The test now searches every mount.
+
+### Fresh-clone dry run (2026-12-04)
+- Followed the README word for word in a new clone with a clean shell. The credential-free part worked as written
+  once Python 3.11 was on the machine. Missing or wrong: Ubuntu 24.04 has no `python3.11` (README now gives the uv
+  route); timings; the credentialed part did not say where ELT-Bench must be (`ELT_BENCH_DIR`), how to get the
+  ground truth, that a template database is needed for transform-only attempts, that the network guard needs sudo
+  without a password, where the Tinker key goes, or what to do when the account refuses passwords; it stopped at
+  `--dry-run` with no real rollout command. `scripts/run_rollout.py` crashed without a `.env` file. All fixed, and
+  the credential-free part was repeated from the updated README in a second clone.
+
+### Report scripts and the cell-level setting (2026-12-04)
+- `scripts/audit_table.py`: the scripted attempts in one table, ELT-Bench's verdict beside our reward.
+- `scripts/sensitivity_table.py`: saved reports rescored under candidate weights, overflow penalty and bypass gate.
+- `cell_credit` (off by default): a column counts by its cells, with a constant guess taken out. Reports now name
+  the creditable columns and say whether the key columns match. Not compared against the column rule yet.

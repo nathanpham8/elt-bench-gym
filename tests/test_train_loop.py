@@ -215,6 +215,11 @@ def test_one_batch_reaches_the_optimizer_step_with_execution_rewards(tinker_stan
     assert data[0].model_input.length == attempts[0]["training_tokens"] == attempts[0]["longest_prompt"] + len(
         state.sampler.last[0]) - 1
     assert attempts[1]["training_tokens"] == sum(d.model_input.length for d in data[1:3]) > attempts[0]["training_tokens"]
+    # the record says where the split is and shows both spellings: the blank line before the closing tag is gone
+    assert attempts[0]["splits"] == [] and attempts[2]["splits"] == []
+    (split,) = attempts[1]["splits"]
+    assert split["turn"] == 2 and 0 < split["offset_in_reply"] < split["reply_tokens"]
+    assert "\n\n</parameter>" in split["as_sampled"] and "\n\n</parameter>" not in split["as_written_back"]
     training = record["groups"][0]["training"]
     assert training["examples"] == 4 and training["tokens"] == sum(d.model_input.length for d in data)
     assert training["dollars_at_list_price"] == round(training["tokens"] * 1.177 / 1e6, 4)
@@ -316,6 +321,47 @@ def test_the_run_stops_before_training_when_a_group_would_cost_too_much(tinker_s
     assert record["training_metrics"] is None and record["sampler_path_after"] is None
     assert "STOPPED BEFORE TRAINING" in record["notes"][0] and "TrainingBudgetExceeded" in json.loads((out / "run.json").read_text())["error"]
     assert not list(out.glob("batch_000000/*/area"))  # the attempts were still freed
+
+
+def test_the_run_stops_before_training_when_sampling_plus_training_would_cost_too_much(tinker_stand_in, tmp_path):
+    """The second limit counts what sampling the group already cost, so one number bounds a whole batch."""
+    state = tinker_stand_in(["oracle", "nothing"])
+    out = tmp_path / "run"
+    with pytest.raises(train.TrainingBudgetExceeded, match="together above the limit of \\$0.00 \\(max_group_dollars\\)"):
+        asyncio.run(train.train(_run(out, group_size=2, batches=1, max_training_dollars=None, max_group_dollars=0.001)))
+    assert state.training.sent == [] and state.training.adam == []
+    record = json.loads((out / "batch_000000" / "batch.json").read_text())
+    assert record["status"] == "sampled and graded, not trained" and record["rewards"] == [[1.0, 0.0]]
+    state = tinker_stand_in(["oracle", "nothing"])  # a limit above the cost changes nothing
+    asyncio.run(train.train(_run(tmp_path / "run2", group_size=2, batches=1, max_group_dollars=5.0)))
+    assert len(state.training.adam) == 1
+
+
+def test_one_training_batch_on_the_local_task_in_the_container_without_tinker(tinker_stand_in, tmp_path, request):
+    """The credential-free step as a model would run it: the local task, each attempt in its own container with no
+    network (kind local_container). Only Tinker is replaced. Runs with --docker."""
+    import shutil
+    import subprocess
+    if not request.config.getoption("--docker"):
+        pytest.skip("container tests run with --docker")
+    if shutil.which("docker") is None or subprocess.run(["docker", "info"], capture_output=True).returncode:
+        pytest.skip("Docker is not available")
+    state = tinker_stand_in(["oracle", "nothing"])
+    out = tmp_path / "run"
+    run = train.Run(out=str(out), task="wall_fasteners", kind="local_container", group_size=2, batches=1)
+    (record,) = asyncio.run(train.train(run))
+    assert record["status"] == "trained" and record["rewards"] == [[1.0, 0.0]]
+    assert record["advantages"][0] == pytest.approx([0.5, -0.5], abs=1e-6)
+    group = record["groups"][0]
+    assert group["kind"] == "local_container" and group["isolation"] == "not_applicable"
+    reports = [a["report"] for a in group["attempts"]]
+    assert [r["status"] for r in reports] == ["graded", "graded"] and reports[0]["rebuild"]["same"]
+    assert len(state.training.sent) == 1 and len(state.training.adam) == 1  # one optimizer step
+    for r in reports:  # the containers and warehouse files are gone
+        assert not subprocess.run(["docker", "ps", "-aq", "--filter", f"label=elt_attempt={r['attempt_id']}"],
+                                  capture_output=True, text=True).stdout.strip()
+    assert not list(out.glob("batch_000000/*/area"))
+    assert not [f for f in _files(out) if PLANT.encode() in f.read_bytes()]  # the secret the attempt printed is redacted
 
 
 def test_one_training_batch_on_the_official_task_without_tinker(tinker_stand_in, tmp_path):

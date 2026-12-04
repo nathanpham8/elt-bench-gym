@@ -74,7 +74,7 @@ def run(attempt, renderer, turns, limits=Limits(), stop_reason="stop"):
 
 
 def oracle_turns(attempt):
-    profile = json.dumps(attempt.dest.dbt_profile(attempt.area))
+    profile = json.dumps(attempt.dest.dbt_profile(attempt.area, attempt.sandbox.inside))  # the path as the attempt sees it
     project = json.dumps({"name": "attempt", "version": "1.0", "profile": "elt",
                           "models": {"attempt": {"+materialized": "table"}}})
     writes = [call("write_file", path="elt/project/dbt_project.yml", content=project),

@@ -290,16 +290,23 @@ def call(method, path, body=None):
 '''
 
 
-def test_an_airbyte_source_not_in_the_task_config_zeroes_the_attempt(world):
-    script = API + '''pg = yaml.safe_load(open("/workspace/config.yaml"))["postgres"]["config"]
+# an Airbyte source that points at another task's Postgres database (also used by scripts/audit_table.py)
+UNLISTED_SOURCE = API + '''pg = yaml.safe_load(open("/workspace/config.yaml"))["postgres"]["config"]
 made = call("POST", "sources", {"name": "other_task", "workspaceId": c["workspace_id"], "configuration": {
     "sourceType": "postgres", "host": pg["host"], "port": pg["port"], "database": "address",
     "username": pg["user"], "password": pg["password"], "schemas": ["public"]}})
 print("created", made["sourceType"])
 '''
 
+# overwrite one of the task's source files in S3 (also used by scripts/audit_table.py)
+CHANGED_SOURCE_FILE = "positionID,positiontitle\n1,changed\n"
+CHANGE_SOURCE = ("AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-west-2 aws --endpoint-url "
+                 "http://elt-localstack:4566 s3 cp /workspace/elt/position.csv s3://human-resources-bucket/position.csv")
+
+
+def test_an_airbyte_source_not_in_the_task_config_zeroes_the_attempt(world):
     def act(area, sb):
-        assert sb.write(area, "elt/other.py", script).exit_code == 0
+        assert sb.write(area, "elt/other.py", UNLISTED_SOURCE).exit_code == 0
         run_all(area, sb, ["python /workspace/elt/other.py"])
         return {"stop_reason": "submit"}
 
@@ -314,9 +321,8 @@ def test_a_changed_source_zeroes_the_attempt_and_is_put_back(world):
     reference = sources.fingerprint(_config(task))
 
     def act(area, sb):
-        assert sb.write(area, "elt/position.csv", "positionID,positiontitle\n1,changed\n").exit_code == 0
-        run_all(area, sb, ["AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-west-2 aws --endpoint-url "
-                           "http://elt-localstack:4566 s3 cp /workspace/elt/position.csv s3://human-resources-bucket/position.csv"])
+        assert sb.write(area, "elt/position.csv", CHANGED_SOURCE_FILE).exit_code == 0
+        run_all(area, sb, [CHANGE_SOURCE])
         return {"stop_reason": "submit"}
 
     r = attempt(world, act)

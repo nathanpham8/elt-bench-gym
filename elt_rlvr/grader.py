@@ -128,6 +128,10 @@ def _compare(gold: pd.DataFrame, got: pd.DataFrame, keys: list[str], creditable:
     out = {"rows_expected": len(gold), "rows_got": len(got), "match": bool(res["match"]),
            "matched": res["matched"], "unmatched": res["unmatched"], "missed": res["missed"],
            "creditable": len(creditable), "creditable_matched": len([c for c in res["matched"] if c in creditable]),
+           # by name, for the cell-level setting: which columns earn credit, and whether every sort-key column matches
+           # (rows are paired by sorting on the keys, so cells can only be counted when the keys are right)
+           "creditable_columns": list(creditable),
+           "key_columns_match": all(c in res["matched"] for c in gold.columns if c.lower() in {k.lower() for k in keys}),
            "columns": columns}
     if disagree:
         out["cell_count_disagrees"] = disagree  # the official column verdict decides the reward; this is a flag

@@ -70,6 +70,7 @@ class Run:
     loss_fn: str = "importance_sampling"  # cookbook default
     remove_constant_reward_groups: bool = False  # cookbook default
     max_training_dollars: float | None = 2.0  # per group, at list price; None: no limit
+    max_group_dollars: float | None = None  # per group, sampling plus training, at list price; None: no limit
     print_rollouts: bool = False  # the loop's full-text dump of sampled attempts in the log
 
     def limits(self) -> Limits:
@@ -87,9 +88,11 @@ class TrainingBudgetExceeded(RuntimeError):
 class RecordedGroupBuilder(EltEnvGroupBuilder):
     """EltEnvGroupBuilder that writes down what its group did, at the point where the loop asks for group rewards."""
 
-    def __init__(self, *args, batch: int, group: int, max_training_dollars: float | None = None, **kwargs):
+    def __init__(self, *args, batch: int, group: int, max_training_dollars: float | None = None,
+                 max_group_dollars: float | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.batch, self.group, self.max_training_dollars = batch, group, max_training_dollars
+        self.max_group_dollars = max_group_dollars
 
     async def compute_group_rewards(self, trajectory_group, env_group):
         out = await super().compute_group_rewards(trajectory_group, env_group)  # the cookbook's default: no group bonus
@@ -100,6 +103,11 @@ class RecordedGroupBuilder(EltEnvGroupBuilder):
                 f"training on this group would cost ${cost:.2f} at list price ({record['training']['tokens']} tokens "
                 f"in {record['training']['examples']} examples from {record['group_size']} attempts), above the limit "
                 f"of ${limit:.2f} (max_training_dollars)")
+        spent, both = record["sampling"]["dollars_at_list_price"], self.max_group_dollars
+        if both is not None and spent + cost > both and "stopped_before_training" not in record:
+            record["stopped_before_training"] = (
+                f"sampling this group cost ${spent:.2f} and training on it would cost ${cost:.2f} at list price, "
+                f"together above the limit of ${both:.2f} (max_group_dollars)")
         folder = Path(self.runs)
         folder.mkdir(parents=True, exist_ok=True)
         text = redact.redact(json.dumps(record, indent=1, default=str), redact.everything())
@@ -111,6 +119,31 @@ class RecordedGroupBuilder(EltEnvGroupBuilder):
                            "so training on this group changes no weight.", self.batch, self.group,
                            len(record["rewards"]), record["rewards"][0] if record["rewards"] else None)
         return out
+
+
+def splits(trajectory, tokenizer=None, context: int = 12) -> list[dict]:
+    """Where an attempt stops being one training example. The loop keeps one example while each prompt is exactly the
+    previous prompt plus the reply as sampled. When the renderer writes a reply back differently, the next prompt no
+    longer extends it and the loop starts a new example that repeats the whole context. For each such place: the
+    turn whose reply came back changed, how far into that reply the first different token is (negative: an earlier
+    part of the prompt changed), and the text around it as sampled and as written back."""
+    out = []
+    for turn, (before, after) in enumerate(zip(trajectory.transitions, trajectory.transitions[1:]), start=1):
+        try:
+            prompt, nxt = before.ob.to_ints(), after.ob.to_ints()
+        except Exception:  # noqa: BLE001: a prompt that is not plain tokens cannot be compared here
+            continue
+        sampled = [*prompt, *before.ac.tokens]
+        if nxt[:len(sampled)] == sampled:
+            continue
+        at = next((i for i, (a, b) in enumerate(zip(sampled, nxt)) if a != b), min(len(sampled), len(nxt)))
+        place = {"turn": turn, "offset_in_reply": at - len(prompt), "reply_tokens": len(before.ac.tokens)}
+        if tokenizer is not None:
+            lo = max(at - context, 0)
+            place["as_sampled"] = tokenizer.decode(sampled[lo:at + context])
+            place["as_written_back"] = tokenizer.decode(nxt[lo:at + context])
+        out.append(place)
+    return out
 
 
 def group_record(builder: RecordedGroupBuilder, trajectories: list, envs: list, group_rewards: list[float]) -> dict:
@@ -135,6 +168,7 @@ def group_record(builder: RecordedGroupBuilder, trajectories: list, envs: list, 
                          "prompt_tokens": prompt, "cached_prompt_tokens": cached, "sampled_tokens": sampled,
                          "longest_prompt": max((t.ob.length for t in trajectory.transitions), default=0),
                          "training_examples": len(examples[i]), "training_tokens": sum(examples[i]),
+                         "splits": splits(trajectory, getattr(getattr(env, "renderer", None), "tokenizer", None)),
                          "report": report})
         usage["prompt_tokens"] += prompt
         usage["cached_prompt_tokens"] += cached
@@ -168,7 +202,8 @@ class EltDataset(types.RLDataset):
         return [RecordedGroupBuilder(s.task, s.group_size, kind=s.kind, mode=s.mode, model_name=s.model_name,
                                      renderer_name=s.renderer_name, limits=limits, runs=str(folder),
                                      isolation=s.isolation, agent_password_key=s.agent_password_key,
-                                     batch=index, group=g, max_training_dollars=s.max_training_dollars)
+                                     batch=index, group=g, max_training_dollars=s.max_training_dollars,
+                                     max_group_dollars=s.max_group_dollars)
                 for g in range(s.groups_per_batch)]
 
 
@@ -188,6 +223,7 @@ class EltDatasetBuilder(types.RLDatasetBuilder):
     max_turns: int = 40
     wall_clock_seconds: float = 1800
     max_training_dollars: float | None = 2.0
+    max_group_dollars: float | None = None
     model_name: str = MODEL
     renderer_name: str = RENDERER
 
@@ -205,7 +241,7 @@ def config(run: Run) -> cookbook.Config:
         out=str(run.out), task=run.task, mode=run.mode, kind=run.kind, isolation=run.isolation,
         agent_password_key=run.agent_password_key, group_size=run.group_size, groups_per_batch=run.groups_per_batch,
         batches=run.batches, max_turns=run.max_turns, wall_clock_seconds=run.wall_clock_minutes * 60,
-        max_training_dollars=run.max_training_dollars)
+        max_training_dollars=run.max_training_dollars, max_group_dollars=run.max_group_dollars)
     made = cookbook.Config(
         learning_rate=run.learning_rate, dataset_builder=builder, model_name=MODEL, renderer_name=RENDERER,
         recipe_name="elt_bench_rlvr", max_tokens=run.limits().max_generation_tokens,

@@ -84,3 +84,23 @@ Full mode (built 2026-12-03)
   saved attempt can be rescored with this gate off. Airbyte errors and missing sync records make an attempt invalid.
 - The loop looks at Airbyte after every turn and remembers the attempt's resources and jobs; reports record the
   turn of the first succeeded sync.
+
+Training, the offline container and the report scripts (built 2026-12-03 and 2026-12-04)
+- Training is tinker-cookbook's loop unchanged; ours is the dataset, the batch record, redaction and a spending
+  guard (docs/training.md).
+- Two container sandboxes share one base (elt_rlvr/sandbox_docker.py): GuardedSandbox for Snowflake attempts, and
+  OfflineSandbox for DuckDB attempts by a model (`--kind local_container`). The offline container has no network
+  interface but loopback, a read-only root, the task files read-only, /workspace/elt writable and the attempt's own
+  warehouse file at /warehouse. The answer key, the solution and the repository are not inside. It exists because
+  the plain-process sandbox runs commands on the host, where the answer key is readable: fine for scripted attempts,
+  not for a model.
+- Cell-level partial credit is a second setting, off by default (`cell_credit`). Per creditable column: the share of
+  cells that match, less the share a constant guess of the most common expected value gets, over one minus that
+  share, never below 0; only when the row count and every key column match. The 0.5 factor and the set of
+  creditable columns are the column rule's. Where every expected cell is the same value the formula has no value
+  and the column rule applies unchanged. Not yet compared against the column rule.
+- scripts/audit_table.py puts the scripted attempts in one table: ELT-Bench's verdict beside our reward. For the
+  local cases ELT-Bench's two rules are applied to the same state, read by a plain query as its connectors read a
+  warehouse; for the Snowflake cases its two official commands run unchanged on the attempt's database.
+- scripts/sensitivity_table.py rescores saved reports under the candidate weights, overflow penalty and bypass gate.
+  A group is a folder with two or more attempts of one task and mode.
