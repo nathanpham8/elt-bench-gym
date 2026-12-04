@@ -8,11 +8,6 @@ from wf_common import *
 def go(sql, key):
     df = load().execute(f"select * from ({sql}) q").df()
     return eva_stage2.sort_by_keys(pd.DataFrame({c: [None if pd.isna(v) else str(v) for v in df[c]] for c in df}), [key])
-RULES = [("drop / 100", " / 100", ""), ("/ 10 instead of / 100", " / 100", " / 10"),
-         ("discontinued spec treated as pre-specified", " or sf.status <> 'active'", ""),
-         ("open only if specified fastener exists and is not active", "sf.sku is null or sf.status <> 'active'", "sf.sku is null and sf.status <> 'active'"),
-         ("inverted: active spec treated as open", "sf.status <> 'active'", "sf.status = 'active'"),
-         ("demand locked to our own brand treated as open", "sf.status <> 'active'", "sf.status <> 'active' or sf.brand = 'Bardiche'")]
 bad = 0
 for m, key in MODELS.items():
     s = solution(m); gold = go(s, key)

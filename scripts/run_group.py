@@ -30,6 +30,7 @@ from tinker_cookbook.rl.rollouts import do_single_rollout  # noqa: E402
 
 from elt_rlvr import redact  # noqa: E402
 from elt_rlvr.env import MODEL, EltEnvGroupBuilder, InvalidAttempt, Limits  # noqa: E402
+from elt_rlvr.backends import HostBackendRefused, refuse_host_for_model  # noqa: E402
 from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION  # noqa: E402
 
 
@@ -87,6 +88,10 @@ async def main() -> int:
                     help="shared only: name of a value in the environment or .env to use in place of the password in "
                          "the task's config.yaml (for accounts that refuse password logins)")
     args = ap.parse_args()
+    try:  # before anything is started or sampled, and for --dry-run too
+        refuse_host_for_model(args.kind)
+    except HostBackendRefused as e:
+        ap.error(str(e))
 
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=4 * args.group_size))
     limits = Limits(max_turns=args.max_turns, wall_clock_seconds=args.wall_clock_minutes * 60)

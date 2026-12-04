@@ -20,6 +20,13 @@ Added here, for two reasons.
    model's reply stays in the history exactly as it wrote it.
 
 An attempt our side could not grade (status invalid) raises InvalidAttempt, so nothing ever trains on it.
+
+3. An error inside one attempt stays inside it. An exception while a turn is carried out (a tool, the renderer, our
+   own bookkeeping) ends that attempt, graded on the state it reached, with stop reason "error" and a flag in its
+   report: the attempt's own reply or files could have caused it, so it is not invalid and it keeps its reward. An
+   attempt that could not be started stands in its group as a NotStarted environment, whose rollout raises
+   InvalidAttempt at once, so the rest of the group runs. What ends an attempt as invalid is only a failure of ours:
+   it could not be started, it could not be graded, or the sampling call failed (elt_rlvr/train.py).
 """
 
 from __future__ import annotations
@@ -27,11 +34,15 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Sequence
 
+import tinker
 from tinker_cookbook.renderers import Renderer, get_renderer
 from tinker_cookbook.renderers.base import Message, classify_parse_failure
 from tinker_cookbook.rl import types
@@ -44,6 +55,8 @@ from elt_rlvr.episode import Attempt
 from elt_rlvr.settings import DEFAULT_ISOLATION
 from elt_rlvr.tasks import REPO
 from elt_rlvr.tools import EltTools
+
+logger = logging.getLogger(__name__)
 
 MODEL = "Qwen/Qwen3.6-35B-A3B"
 RENDERER = "qwen3_5_disable_thinking"  # thinking off
@@ -84,6 +97,7 @@ class EltMessageEnv(AgentToolMessageEnv):
     stop_reason: str | None = field(default=None, init=False)
     result: tuple[float, dict[str, float]] | None = field(default=None, init=False)
     peak_tokens: int = field(default=0, init=False)
+    error: str | None = field(default=None, init=False)  # the exception that ended a turn, if one did
     reply_errors: dict[str, int] = field(default_factory=lambda: {k: 0 for k in prompts.REPLY_ERRORS}, init=False)
     _bad_in_a_row: int = field(default=0, init=False)
     _t0: float = field(default_factory=time.time, init=False)
@@ -103,7 +117,9 @@ class EltMessageEnv(AgentToolMessageEnv):
         outcome = {"stop_reason": self.stop_reason, "commands": list(self.elt_tools.commands),
                    "turns": self._turn_count, "tokens": {"peak_prompt": self.peak_tokens},
                    "reply_errors": dict(self.reply_errors), "submitted": self.elt_tools.submitted}
-        report = await asyncio.to_thread(self.attempt.finish, outcome)
+        if self.error:
+            outcome["error"] = self.error
+        report = await asyncio.to_thread(self.attempt.finish, outcome)  # never raises: graded or invalid
         if report["status"] != "graded":
             raise InvalidAttempt(report)
         metrics = {"elt/reward": report["reward"], "elt/transform": report["transform"] or 0.0,
@@ -168,9 +184,20 @@ class EltMessageEnv(AgentToolMessageEnv):
 
 
 class EltEnv(EnvFromMessageEnv):
-    """EnvFromMessageEnv, plus the guarantee that an episode it ends on its own is still graded."""
+    """EnvFromMessageEnv, plus: an episode it ends on its own is still graded; an exception in a turn ends the
+    attempt graded instead of leaving the rollout; and a count of what was sampled, which is the only record of an
+    attempt's tokens when its rollout fails (the loop then has no trajectory for it)."""
 
     message_env: EltMessageEnv
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.usage = {"turns": 0, "prompt_tokens": 0, "sampled_tokens": 0}
+        self._prompt_tokens = 0  # length of the prompt the next reply answers
+
+    @property
+    def attempt(self) -> Attempt:
+        return self.message_env.attempt
 
     async def initial_observation(self):
         out = await super().initial_observation()
@@ -178,6 +205,7 @@ class EltEnv(EnvFromMessageEnv):
             self.message_env.stop_reason = "context_overflow"
             reward, metrics = await self.message_env._grade()
             return types.InitialObservationOverflow(reward=reward, metrics={**out.metrics, **metrics}, logs=out.logs)
+        self._prompt_tokens = out[0].length
         return out
 
     def _raw_reply(self, action: types.Action) -> Message:
@@ -188,6 +216,39 @@ class EltEnv(EnvFromMessageEnv):
         return {"role": "assistant", "content": self.renderer.tokenizer.decode(tokens)}
 
     async def step(self, action: types.Action, *, extra: types.ActionExtra | None = None) -> types.StepResult:
+        self.usage["turns"] += 1
+        self.usage["prompt_tokens"] += self._prompt_tokens
+        self.usage["sampled_tokens"] += len(action)
+        try:
+            result = await self._turn(action, extra)
+        except (InvalidAttempt, asyncio.CancelledError):
+            raise
+        except Exception as e:  # noqa: BLE001: whatever a turn raised, the attempt is graded as it stands
+            result = await self._ended_by_error(e)
+        self._prompt_tokens = result.next_observation.length
+        return result
+
+    async def _ended_by_error(self, error: Exception) -> types.StepResult:
+        env = self.message_env
+        # the traceback goes into the message, not exc_info: only the message is redacted (train.redact_logging)
+        logger.error("attempt %s: a turn raised; the attempt ends here and is graded on the state it reached\n%s",
+                     env.attempt.area.attempt_id if env.attempt.area else None,
+                     "".join(traceback.format_exception(error)))
+        if env.result is None:  # not graded yet (if it was, the error came after the grade and changes nothing)
+            env.error = f"{type(error).__name__}: {str(error)[:300]}"
+            env.stop_reason = "error"
+            try:
+                await env._grade()  # raises InvalidAttempt if our side cannot grade it
+            except InvalidAttempt:
+                raise
+            except Exception as again:  # noqa: BLE001: it cannot even be ended: ours, so it is invalid
+                await asyncio.to_thread(env.attempt.abort, f"ending the attempt: {type(again).__name__}: {again}")
+                raise InvalidAttempt(env.attempt.report) from again
+        reward, metrics = env.result
+        return types.StepResult(reward=reward, episode_done=True, next_observation=tinker.ModelInput.empty(),
+                                next_stop_condition=self._base_stop_condition, metrics=metrics, logs={})
+
+    async def _turn(self, action: types.Action, extra: types.ActionExtra | None) -> types.StepResult:
         env = self.message_env
         message, termination = self.renderer.parse_response(action)
         kind = text = None
@@ -234,6 +295,22 @@ def build_env(attempt: Attempt, renderer: Renderer, limits: Limits = Limits()) -
                   context_overflow_reward=0.0, terminate_on_length=True)
 
 
+class NotStarted(types.Env):
+    """Stands in a group for an attempt that could not be started (a failure of ours, after one retry). Its rollout
+    raises InvalidAttempt before anything is sampled, so the other attempts of the group run without it."""
+
+    def __init__(self, attempt: Attempt):
+        self.attempt = attempt
+        self.message_env = SimpleNamespace(attempt=attempt, history=[], initial_messages=[])
+        self.usage = {"turns": 0, "prompt_tokens": 0, "sampled_tokens": 0}
+
+    async def initial_observation(self):
+        raise InvalidAttempt(self.attempt.report)
+
+    async def step(self, action, *, extra=None):
+        raise InvalidAttempt(self.attempt.report)
+
+
 class EltEnvGroupBuilder(types.EnvGroupBuilder):
     """A group of attempts at one task, for the training loop. Holds only settings, so it can be pickled; the
     warehouse areas and containers are made in make_envs and always freed in cleanup."""
@@ -265,11 +342,8 @@ class EltEnvGroupBuilder(types.EnvGroupBuilder):
                           for _ in range(self.group_size)]
         self._made.extend(self._attempts)
         started = await asyncio.gather(*(asyncio.to_thread(a.start) for a in self._attempts))
-        bad = [a for a, ok in zip(self._attempts, started) if not ok]
-        if bad:
-            await self.cleanup()
-            raise InvalidAttempt(bad[0].report)
-        return [build_env(a, renderer, self.limits) for a in self._attempts]
+        # an attempt that could not be started is invalid on its own; the group keeps its size and its order
+        return [build_env(a, renderer, self.limits) if ok else NotStarted(a) for a, ok in zip(self._attempts, started)]
 
     async def cleanup(self) -> None:
         """Free whatever an unfinished attempt still holds (a crash, a dropped rollout). Safe to repeat."""

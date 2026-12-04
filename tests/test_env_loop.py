@@ -265,3 +265,56 @@ def test_group_builder_frees_every_group_it_made_when_asked_twice(tmp_path):
     assert first is not second and not first.finished and not second.finished
     asyncio.run(builder.cleanup())
     assert first.report["status"] == second.report["status"] == "invalid" and gone(first) and gone(second)
+
+
+def test_an_exception_in_a_turn_ends_the_attempt_graded_on_the_state_it_reached(renderer, tmp_path):
+    """Something raises while the third turn is carried out, after the tables were built. The rollout does not
+    raise: the attempt ends there, is graded as it stands and keeps what it earned."""
+    attempt, _ = start(tmp_path)
+    r, tok = renderer
+    env = build_env(attempt, r)
+    count, calls = env.message_env.count_tokens, []
+
+    def failing(messages):
+        calls.append(1)
+        if len(calls) == 3:  # after the turn that ran dbt
+            raise RuntimeError("something broke while the turn was carried out")
+        return count(messages)
+
+    env.message_env.count_tokens = failing
+    trajectory = asyncio.run(do_single_rollout(Scripted(tok, oracle_turns(attempt)), env))
+    report = attempt.report
+    assert (report["status"], report["reward"], report["stop_reason"]) == ("graded", 1, "error")
+    assert report["turns"] == 3 and report["submitted"] is False and gone(attempt)
+    assert report["flags"] == ["ended by an error in a turn: RuntimeError: something broke while the turn was carried out"]
+    assert len(trajectory.transitions) == 3 and trajectory.transitions[-1].reward == 1  # the loop gets the reward
+    assert trajectory.transitions[-1].episode_done and env.usage["turns"] == 3 and env.usage["sampled_tokens"] > 0
+
+
+def test_an_attempt_that_cannot_start_stands_in_its_group_and_the_others_run(renderer, tmp_path, monkeypatch):
+    from elt_rlvr.env import NotStarted
+    from elt_rlvr.sandbox import LocalSandbox
+    real, failures = LocalSandbox.start, []
+
+    def start_once_broken(self, area, task=None):
+        if len(failures) < 2:  # the first attempt to ask fails, and so does its one retry
+            failures.append(area.attempt_id)
+            raise DestinationDown("simulated: the sandbox cannot be started")
+        return real(self, area, task)
+
+    monkeypatch.setattr(LocalSandbox, "start", start_once_broken)
+    builder = EltEnvGroupBuilder("wall_fasteners", 1, kind="local", runs=str(tmp_path))
+    (env,) = asyncio.run(builder.make_envs())  # no exception: the group keeps its place for it
+    assert isinstance(env, NotStarted) and len(failures) == 2 and failures[0] != failures[1]
+    _, tok = renderer
+    policy = Scripted(tok, ["done" + END])
+    with pytest.raises(InvalidAttempt, match="setup: simulated: the sandbox cannot be started"):
+        asyncio.run(do_single_rollout(policy, env))
+    assert policy.prompts == []  # nothing was sampled for it
+    report = env.attempt.report
+    assert report["status"] == "invalid" and report["reward"] is None and report["reward_by_rule"]["cell_rule"] is None
+    assert not list(tmp_path.glob("*/area"))  # both tries were freed
+    (env,) = asyncio.run(builder.make_envs())  # the next group starts normally
+    asyncio.run(do_single_rollout(Scripted(tok, ["done" + END]), env))
+    assert env.attempt.report["status"] == "graded"
+    asyncio.run(builder.cleanup())

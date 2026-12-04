@@ -25,18 +25,25 @@ def cell_credit(cells_matched: int, mode_count: int, rows: int) -> float:
     return max(0.0, (cells_matched / rows - guess) / (1 - guess))
 
 
-def cell_share(t: dict) -> float:
-    """Mean cell credit over the table's creditable columns. Only called when rows can be paired."""
-    if "creditable_columns" not in t or "key_columns_match" not in t:
-        raise ValueError("this report was graded before cell-level credit existed: it lacks creditable_columns")
-    if not t["key_columns_match"]:
-        return 0.0
+def cell_rule_disagreements(t: dict) -> list[str]:
+    """Creditable columns the official comparator calls not matched although our cell count says every cell matches.
+    Our count is built from the comparator's helpers and should never say so; if it does, the comparator decides."""
     rows = t["rows_expected"]
+    return [c for c in t.get("creditable_columns", []) if c not in t["matched"]
+            and (t["columns"][c]["cells_matched"] or 0) >= rows > 0]
+
+
+def cell_share(t: dict) -> float:
+    """Mean cell credit over the table's creditable columns. Only called when rows can be paired: the row count is
+    right and every sort-key column matches. The official comparator's verdict for a whole column always stands:
+    a column it matched counts 1, and a column it did not match never counts 1, whatever the cell count says."""
+    rows = t["rows_expected"]
+    disputed = cell_rule_disagreements(t)
     credit = 0.0
     for c in t["creditable_columns"]:
         if c in t["matched"]:
-            credit += 1.0  # the official comparator's verdict for a whole column stands
-        else:
+            credit += 1.0
+        elif c not in disputed:  # a disputed column earns 0 (the grader flags it: cell_count_disagrees)
             col = t["columns"][c]
             credit += cell_credit(col["cells_matched"] or 0, col["gold_mode_count"], rows)
     return credit / len(t["creditable_columns"])
@@ -48,10 +55,28 @@ def table_score(t: dict, s: RewardSettings = DEFAULT) -> float:
     if t["match"]:
         return 1.0
     if t["rows_got"] == t["rows_expected"] and t["creditable"]:
-        if s.cell_credit:
-            return s.partial_factor * cell_share(t)
-        return s.partial_factor * t["creditable_matched"] / t["creditable"]
+        by_column = s.partial_factor * t["creditable_matched"] / t["creditable"]
+        if not s.cell_credit:
+            return by_column
+        if "creditable_columns" not in t or "key_columns_match" not in t:
+            raise ValueError("this report was graded before cell-level credit existed: it lacks creditable_columns")
+        if not t["key_columns_match"]:
+            return by_column  # rows cannot be paired by a wrong key, so cells cannot be counted: the column rule
+        return s.partial_factor * cell_share(t)
     return 0.0
+
+
+def both_rules(report: dict, s: RewardSettings = DEFAULT) -> dict:
+    """The reward under the column rule and under the cell rule, with every other setting as in `s`. Saved in every
+    report whichever rule is on, so the two can be compared on the same attempts later."""
+    from dataclasses import replace
+    out = {}
+    for name, on in (("column_rule", False), ("cell_rule", True)):
+        try:
+            out[name] = reward(report, replace(s, cell_credit=on))
+        except ValueError:  # a report without the names the cell rule needs
+            out[name] = None
+    return out
 
 
 def transform_score(report: dict, s: RewardSettings = DEFAULT) -> float:

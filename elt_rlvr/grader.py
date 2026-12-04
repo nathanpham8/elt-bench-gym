@@ -71,7 +71,12 @@ def _csv_round_trip(df: pd.DataFrame, path: Path) -> pd.DataFrame:
 
 
 def _cells_matched(gold: pd.Series, out: pd.Series) -> int:
-    """How many cells of one column match, by the same rules check_corretness applies to the whole column ("typed"):
+    """How many cells of one column match (see cell_mask)."""
+    return int(cell_mask(gold, out).sum())
+
+
+def cell_mask(gold: pd.Series, out: pd.Series) -> np.ndarray:
+    """Which cells of one column match, by the same rules check_corretness applies to the whole column ("typed"):
     numbers within its tolerance (exact for integer columns, last shared decimal place otherwise), text equal
     ignoring case and surrounding spaces, NULL only with NULL. Built from its own helpers; the caller checks that a
     full count agrees with its verdict for the column."""
@@ -95,16 +100,16 @@ def _cells_matched(gold: pd.Series, out: pd.Series) -> int:
             else:
                 places = max(min(ev._column_decimals(gold), ev._column_decimals(out)), 1)
                 fine = diff <= 10.0 ** -places * 1.000001 + 1e-9 + 1e-9 * np.abs(b)
-        return int(np.sum((nan_a & nan_b) | (~nan_a & ~nan_b & close & fine)))
-    hits = 0
+        return (nan_a & nan_b) | (~nan_a & ~nan_b & close & fine)
+    hits = []
     for x, y in zip(gold, out):
         if pd.isna(x) or pd.isna(y):
-            hits += pd.isna(x) and pd.isna(y)
+            hits.append(bool(pd.isna(x) and pd.isna(y)))
         elif isinstance(x, str) and isinstance(y, str):
-            hits += x.strip().lower() == y.strip().lower()
+            hits.append(x.strip().lower() == y.strip().lower())
         else:
-            hits += x == y
-    return int(hits)
+            hits.append(bool(x == y))
+    return np.array(hits, dtype=bool)
 
 
 def _compare(gold: pd.DataFrame, got: pd.DataFrame, keys: list[str], creditable: list[str]) -> dict:
@@ -183,6 +188,8 @@ class Grader:
             report["tables"][m] = self._table(task, area, m, key[m], present)
         if any(t.get("quoted_names") for t in report["tables"].values()):
             report["flags"].append("quoted_names")
+        if any(t.get("cell_count_disagrees") for t in report["tables"].values()):
+            report["flags"].append("cell_count_disagrees")  # our cell count and the official column verdict differ
         report["grade_seconds"] = round(time.time() - start, 3)
         return report
 

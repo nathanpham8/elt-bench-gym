@@ -30,6 +30,7 @@ from tinker_cookbook.rl.rollouts import do_single_rollout  # noqa: E402
 
 from elt_rlvr.env import MODEL, RENDERER, InvalidAttempt, Limits, backend, build_env  # noqa: E402
 from elt_rlvr.episode import Attempt  # noqa: E402
+from elt_rlvr.backends import HostBackendRefused, refuse_host_for_model  # noqa: E402
 from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION, PRICE  # noqa: E402
 
 
@@ -77,6 +78,10 @@ async def main() -> int:
                          "the task's config.yaml (for accounts that refuse password logins)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    try:  # before anything is started or sampled, and for --dry-run too
+        refuse_host_for_model(args.backend)
+    except HostBackendRefused as e:
+        ap.error(str(e))
 
     limits = Limits(max_turns=args.max_turns, wall_clock_seconds=args.wall_clock_minutes * 60)
     tokenizer = tokenizer_utils.get_tokenizer(MODEL)

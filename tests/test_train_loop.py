@@ -71,9 +71,11 @@ class ScriptedSampler:
     """Where Tinker's sampling client would be. A prompt names its attempt (the container name in the system prompt),
     and each attempt plays the replies script(index in the group, attempt) gives it."""
 
-    def __init__(self, tok, made: dict, script):
+    def __init__(self, tok, made: dict, script, weights=None):
         self.tok, self.made, self.script, self.scripts, self.calls = tok, made, script, {}, 0
         self.last, self.watch, self.watched = {}, None, []  # last reply per position; a file to look for at each call
+        self.weights = weights  # the saved state this sampler stands for (None: a new adapter)
+        self.batches = []  # the batch folder of every sampling call, in order
 
     async def sample(self, prompt, num_samples, sampling_params):
         text = self.tok.decode(prompt.to_ints())
@@ -82,9 +84,13 @@ class ScriptedSampler:
         if attempt_id not in self.scripts:
             self.scripts[attempt_id] = list(self.script(index, attempt))
         self.calls += 1
+        self.batches.append(attempt.area.run_dir.parent.name)
         if self.watch is not None:
             self.watched.append((attempt.area.run_dir.parent.name, self.watch.is_file()))
-        tokens = self.tok.encode(self.scripts[attempt_id].pop(0), add_special_tokens=False)
+        reply = self.scripts[attempt_id].pop(0)
+        if callable(reply):  # a hook: returns the reply, or raises as a failing sampling call would
+            reply = reply()
+        tokens = self.tok.encode(reply, add_special_tokens=False)
         self.last[index] = tokens
         sequence = SimpleNamespace(tokens=tokens, logprobs=[-0.5] * len(tokens), stop_reason="stop", sequence_id=None)
         return SimpleNamespace(sequences=[sequence], prompt_cache_hit_tokens=0)
@@ -125,10 +131,12 @@ def tinker_stand_in(monkeypatch):
         tok = tokenizer_utils.get_tokenizer(MODEL)
     except Exception as e:  # noqa: BLE001: no network and no cached tokenizer
         pytest.skip(f"tokenizer for {MODEL} not available: {type(e).__name__}")
-    made, state = {}, SimpleNamespace(asked=None, training=None, sampler=None)
+    made, state = {}, SimpleNamespace(asked=None, training=None, sampler=None, script=None, resumed_from=[])
 
     def use(script):  # a list of parts for the local task, or script(index, attempt) -> replies
-        state.sampler = ScriptedSampler(tok, made, local_parts(script) if isinstance(script, list) else script)
+        state.script = local_parts(script) if isinstance(script, list) else script
+        state.asked, state.resumed_from = None, []
+        state.sampler = ScriptedSampler(tok, made, state.script)
         state.training = FakeTraining(state.sampler)
         return state
 
@@ -146,11 +154,21 @@ def tinker_stand_in(monkeypatch):
             state.asked = (model, rank)
             return state.training
 
+        async def create_training_client_from_state_with_optimizer(self, path, user_metadata=None):
+            # a resumed run: a new training client loaded from a saved state, and a sampler that stands for it
+            state.resumed_from.append(path)
+            state.sampler = ScriptedSampler(tok, made, state.script, weights=path)
+            state.training = FakeTraining(state.sampler)
+            return state.training
+
+        def create_rest_client(self):  # the loop asks the checkpoint for its renderer name; it goes on without
+            raise ValueError("the stand-in has no REST client")
+
     make_envs = EltEnvGroupBuilder.make_envs
 
     async def spy(self):
         envs = await make_envs(self)
-        made.update({a.area.attempt_id: (i, a) for i, a in enumerate(self._attempts)})
+        made.update({a.area.attempt_id: (i, a) for i, a in enumerate(self._attempts) if a.area is not None})
         return envs
 
     monkeypatch.setattr(tinker, "ServiceClient", Service)
@@ -176,6 +194,11 @@ def _run(out, **settings):
     return train.Run(out=str(out), task="wall_fasteners", kind="local", **settings)
 
 
+def _train(run, **kwargs):
+    """The loop with Tinker replaced by written replies: the one case where kind local is allowed (scripted_policy)."""
+    return asyncio.run(train.train(run, scripted_policy=True, **kwargs))
+
+
 def _files(out):
     return [p for p in Path(out).rglob("*") if p.is_file()]
 
@@ -183,7 +206,7 @@ def _files(out):
 def test_one_batch_reaches_the_optimizer_step_with_execution_rewards(tinker_stand_in, tmp_path):
     state = tinker_stand_in(["oracle", "oracle_loose", "nothing"])
     out = tmp_path / "run"
-    records = asyncio.run(train.train(_run(out, group_size=3, batches=1)))
+    records = _train(_run(out, group_size=3, batches=1))
 
     # the loop was given our settings, and asked Tinker for the adapter we decided on
     assert state.asked == (MODEL, 32)
@@ -238,7 +261,7 @@ def test_one_batch_reaches_the_optimizer_step_with_execution_rewards(tinker_stan
     assert record["sampler_path_after"] == "tinker://stand-in/sampler/000001"
     summary = json.loads((out / "run.json").read_text())
     assert summary["error"] is None and summary["final_sampler_path"] == "tinker://stand-in/sampler/final"
-    assert summary["rollout_strategy"] == "FailFast" and summary["batches_recorded"][0]["rewards"] == [[1.0, 1.0, 0.0]]
+    assert summary["rollout_strategy"] == "KeepValid" and summary["batches_recorded"][0]["rewards"] == [[1.0, 1.0, 0.0]]
 
     # the loop exported the sampled text (its rollout summaries, HTML and log); none of it still holds the secret
     exported = [p for p in _files(out / "cookbook")]
@@ -250,14 +273,14 @@ def test_one_batch_reaches_the_optimizer_step_with_execution_rewards(tinker_stan
 
     # a second run into the same folder would silently resume the first: refused
     with pytest.raises(SystemExit, match="already holds a training run"):
-        asyncio.run(train.train(_run(out, group_size=3, batches=1)))
+        _train(_run(out, group_size=3, batches=1))
 
 
 def test_a_constant_reward_group_is_reported_not_skipped_silently(tinker_stand_in, tmp_path):
     state = tinker_stand_in(["nothing", "nothing"])
     out = tmp_path / "run"
     state.sampler.watch = out / "batch_000000" / "batch.json"
-    records = asyncio.run(train.train(_run(out, group_size=2, batches=2)))
+    records = _train(_run(out, group_size=2, batches=2))
 
     assert [r["batch"] for r in records] == [0, 1]
     for record in records:
@@ -314,7 +337,7 @@ def test_the_run_stops_before_training_when_a_group_would_cost_too_much(tinker_s
     state = tinker_stand_in(["oracle", "nothing"])
     out = tmp_path / "run"
     with pytest.raises(train.TrainingBudgetExceeded, match="above the limit of \\$0.00"):
-        asyncio.run(train.train(_run(out, group_size=2, batches=1, max_training_dollars=0.001)))
+        _train(_run(out, group_size=2, batches=1, max_training_dollars=0.001))
     assert state.training.sent == [] and state.training.adam == []  # nothing was sent to the optimizer
     record = json.loads((out / "batch_000000" / "batch.json").read_text())  # and the batch is still on record
     assert record["status"] == "sampled and graded, not trained" and record["rewards"] == [[1.0, 0.0]]
@@ -328,12 +351,12 @@ def test_the_run_stops_before_training_when_sampling_plus_training_would_cost_to
     state = tinker_stand_in(["oracle", "nothing"])
     out = tmp_path / "run"
     with pytest.raises(train.TrainingBudgetExceeded, match="together above the limit of \\$0.00 \\(max_group_dollars\\)"):
-        asyncio.run(train.train(_run(out, group_size=2, batches=1, max_training_dollars=None, max_group_dollars=0.001)))
+        _train(_run(out, group_size=2, batches=1, max_training_dollars=None, max_group_dollars=0.001))
     assert state.training.sent == [] and state.training.adam == []
     record = json.loads((out / "batch_000000" / "batch.json").read_text())
     assert record["status"] == "sampled and graded, not trained" and record["rewards"] == [[1.0, 0.0]]
     state = tinker_stand_in(["oracle", "nothing"])  # a limit above the cost changes nothing
-    asyncio.run(train.train(_run(tmp_path / "run2", group_size=2, batches=1, max_group_dollars=5.0)))
+    _train(_run(tmp_path / "run2", group_size=2, batches=1, max_group_dollars=5.0))
     assert len(state.training.adam) == 1
 
 

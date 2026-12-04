@@ -37,6 +37,7 @@ import pandas as pd
 import yaml
 
 from elt_rlvr import snowflake_login
+from elt_rlvr.audit import QUERY_HISTORY
 from elt_rlvr.destinations.base import ID, Area, AttemptFault, Destination, DestinationDown
 from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION
 from elt_rlvr.tasks import REPO, Task, TaskError, elt_bench_dir
@@ -469,7 +470,7 @@ class SnowflakeDestination(Destination):
         out = {"attributed_by": "database" if shared else "role", "still_running": busy(rows),
                "total": len(rows), "failed": 0, "denied": 0, "denied_inside_own_database": 0,
                "denied_outside_own_database": 0, "denied_role_or_privilege": 0, "other_location_ok": 0,
-               "role_or_token_change": 0, "by_error_code": {}}
+               "role_or_token_change": 0, "query_history_reads": 0, "by_error_code": {}}
         # Which program sent each query, by session: Airbyte's JDBC driver and dbt both mark their statements.
         # "unmarked" is everything else: the attempt's own scripts, and Airbyte's connection checks.
         clients = {}
@@ -501,6 +502,10 @@ class SnowflakeDestination(Destination):
                 out["other_location_ok"] += bool(names)
             if re.match(r"\s*(use\s+(secondary\s+)?role|alter\s+user|grant\s|revoke\s)", text or "", re.I):
                 out["role_or_token_change"] += 1
+            # the attempt read query history, where the SQL of other attempts of the same user is visible (a known
+            # limit of per_attempt mode). Counted, never scored. A failed query's text is hidden, so only reads that ran.
+            if QUERY_HISTORY.search(text or ""):
+                out["query_history_reads"] += 1
         return out
 
     # ---- after the attempt: reading its database

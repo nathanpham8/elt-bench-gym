@@ -40,9 +40,12 @@ Grader, reward and local test (built 2026-12-02)
   other quoted column still matches, as officially. The ORDER BY columns come from each task's evaluation query (they
   differ from the sort keys in 12 of 202 queries).
 - Invalid: health check or area creation failing twice, the warehouse unreachable twice while grading, or our own
-  failure twice before reading anything the attempt wrote. Everything else is graded, if need be as 0.
+  failure twice before reading anything the attempt wrote. Everything else is graded, if need be as 0. Once the
+  grade exists, no later step (rebuild check, logs, cleanup) can make the attempt invalid or change its reward.
 - Rebuild check: when an attempt earned credit and left a dbt project, that project runs again on a new area and is
-  graded; the report records whether every table came out the same. Log only.
+  graded; the report records whether every table came out the same. Log only. The project is the attempt's own
+  files, so the copy takes regular files only and never follows a link, every file is created new inside the new
+  area's workspace, the dbt run has a time limit (600 seconds for the check), and any error is the result `error`.
 - Sandboxes: LocalSandbox (plain process: proves grading and scores) and DockerSandbox (no network, sees only its
   workspace and warehouse folder: also proves isolation). Same test, `--docker` flag.
 - Versions: the local environment uses the official evaluation run's pandas 3.0.6 and numpy 1.26.4, so the comparator
@@ -98,7 +101,10 @@ Training, the offline container and the report scripts (built 2026-12-03 and 202
   cells that match, less the share a constant guess of the most common expected value gets, over one minus that
   share, never below 0; only when the row count and every key column match. The 0.5 factor and the set of
   creditable columns are the column rule's. Where every expected cell is the same value the formula has no value
-  and the column rule applies unchanged. Not yet compared against the column rule.
+  and the column rule applies unchanged. With a wrong key column rows cannot be paired, and the table gets its
+  column-rule score. The official comparator's verdict on a whole column stands: a column it rejects never
+  counts as fully matching, and a report where our cell count says otherwise is flagged (`cell_count_disagrees`).
+  Every report saves the reward under both rules (`reward_by_rule`). Comparison: `scripts/compare_credit.py`.
 - scripts/audit_table.py puts the scripted attempts in one table: ELT-Bench's verdict beside our reward. For the
   local cases ELT-Bench's two rules are applied to the same state, read by a plain query as its connectors read a
   warehouse; for the Snowflake cases its two official commands run unchanged on the attempt's database.

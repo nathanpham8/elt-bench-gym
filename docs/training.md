@@ -46,12 +46,36 @@ The loop is not patched. The record is taken where the loop already calls our co
 | Learning rate | 1e-5 | the cookbook's harbor_rl recipe (`Config` has no default) |
 | Adam | beta1 0.9, beta2 0.95, eps 1e-8 | fixed inside the cookbook's train step |
 | Temperature, tokens per turn | 1.0, 4096 | cookbook default; our turn limit |
-| Rollout errors | fail fast | cookbook default for this model |
+| Rollout errors | `KeepValid` (ours), given to the loop as `rollout_error_tolerance` | below |
 | `save_every` | 1 (cookbook default 20) | ours: every batch leaves a sampler path |
 | Turn cap, number of batches | `--max-turns`, `--batches` | arguments |
 
-Fail fast means an attempt our side could not grade (status invalid) stops the run. The records are still written
-and every attempt is still freed.
+### When something fails
+
+The loop's default (fail fast) ends the whole run on the first exception in any attempt. We hand it our own rollout
+strategy, `KeepValid` (`elt_rlvr/train.py`), through its setting `rollout_error_tolerance`. The loop is not patched.
+
+- An attempt is **invalid** only when the failure is ours: it could not be started, it could not be graded (each
+  after one retry), or its sampling call raised. It is marked with the reason in its own `report.json`, logged
+  (`INVALID ATTEMPT` in `logs.log`, a note in `batch.json`, a line in `run_log.jsonl`) and left out of the group the
+  loop trains on. What it sampled before it failed still counts as cost.
+- An error caused by the attempt's own reply or files never makes it invalid. An exception while a turn is carried
+  out ends the attempt, graded on the state it reached (stop reason `error`, a flag in the report). An error in
+  the rebuild check is the logged result `error`. In both cases the reward for the state reached stands.
+- A group trains if at least half of its attempts are valid (4 of 8; `--min-valid-attempts`). Advantages are
+  centered over the valid attempts only. With fewer, the batch is **skipped**: nothing is trained, no weights are
+  saved, the loop goes on. Three skipped batches in a row stop the run.
+- The spending guards are not attempt failures: they still stop the run.
+
+### Stopping and resuming
+
+Two stops are on purpose and clean (no exception, exit code 3, the reason in `run.json` under `stopped`): three
+skipped batches in a row, and the spending cap of the whole run (below). Every trained batch has already saved its
+weights (`save_every` 1), so nothing is lost. The same command with `--resume` continues: the loop loads the last
+saved state and starts at the batch after it. Batch folders from that batch on (sampled by the earlier start, never
+trained into saved weights) are moved to `not_resumed/`; their cost still counts toward the cap. Tested with the
+stand-in: a run stopped after its second batch, cleanly and by a kill, samples its third batch from the state saved
+after the second (`tests/test_train_failures.py`). Not run against Tinker.
 
 ## What a run leaves
 
@@ -111,6 +135,13 @@ Two limits stop a run before the training step. The batch is then recorded as sa
 
 - `--max-training-dollars` (default 2.00 per group, at list price): the group's training examples alone.
 - `--max-group-dollars` (off by default): what sampling the group cost plus what training on it would cost.
+
+A third limit covers the whole run and is checked before each batch: `--max-run-dollars` (default 10.00, at list
+price). It counts sampling and training of every group on record in the run folder, resumed parts included. The run
+stops cleanly before a batch if the total has reached the cap, or if one more batch like the most expensive so far
+would pass it. Limits of this cap: it cannot stop a batch that is being sampled (the turn cap, the context limit and
+the wall clock bound that); a first batch always runs; what a batch sampled before the process was killed is on no
+record; invalid attempts are priced without a cache discount.
 
 Each attempt's record has `training_examples` and `training_tokens`, computed with the loop's own function.
 

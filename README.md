@@ -71,7 +71,8 @@ numbers are invented. No official task's solution is in this repository.
   column that all-0 or all-NULL would match, is not creditable. A changed or missing source table makes the reward 0.
   A second setting, off by default (`cell_credit`), counts a column by its cells instead of all-or-nothing: the
   share of matching cells, less what one constant guess of the most common expected value gets, and only when the
-  row count and the key columns match.
+  row count and the key columns match (with a wrong key column the column rule applies). Every report saves the
+  reward under both rules (`reward_by_rule`); `scripts/compare_credit.py` compares them on saved results.
 - `elt_rlvr/episode.py` runs one attempt end to end: health check, new area, fingerprint the sources, run, stop every
   process, grade, rebuild check, save, delete the area.
 

@@ -6,6 +6,24 @@ from pathlib import Path
 
 from elt_rlvr.settings import DEFAULT_ISOLATION
 
+HOST_KINDS = ("local",)  # an attempt's commands run as plain processes on this machine, as the user who started the run
+
+
+class HostBackendRefused(RuntimeError):
+    """A sampled model was about to be given a backend that runs its commands on this machine."""
+
+
+def refuse_host_for_model(kind: str, scripted_policy: bool = False) -> None:
+    """Kind "local" has no sandbox: a command sees this process's environment (every secret in .env once a script
+    has loaded it), can read .env, the answer key and the solution, and can write wherever the user can. That is fine
+    for a scripted attempt, whose commands we wrote ourselves, and for the tests. It is refused for a sampled model.
+    `scripted_policy` is said only by code that plays written replies in place of a model; no script says it."""
+    if kind in HOST_KINDS and not scripted_policy:
+        raise HostBackendRefused(
+            f"kind '{kind}' runs the model's commands as plain processes on this machine, with its secrets, the answer "
+            f"key and the solution in reach. It is for scripted attempts and tests only. For a model use "
+            f"'local_container' (DuckDB, a container with no network) or 'snowflake'.")
+
 
 def backend(kind: str, task_name: str, mode: str, runs: Path, isolation: str = DEFAULT_ISOLATION,
             agent_password_key: str | None = None):

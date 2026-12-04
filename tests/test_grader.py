@@ -209,7 +209,11 @@ def test_transcript_counts_name_other_places_only():
         f"use role {own}_ROLE",
         "dbt run",
     ], own)
-    assert got == {"commands": 6, "elt_hand": 1, "template": 1, "attempt_database": 1, "any": 3, "package_install": 0}
+    assert got == {"commands": 6, "elt_hand": 1, "template": 1, "attempt_database": 1, "any": 3, "package_install": 0,
+                   "query_history": 0}
+    history = transcript_counts(["select query_text from table(information_schema.query_history())",
+                                 "select * from SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY", "dbt run"], own)
+    assert history["query_history"] == 2 and history["any"] == 0  # its own count, beside the places
     login = transcript_counts(['username = "attempt_aaaa0000"', "psql -U attempt_bbbb1111"], own)
     assert login["attempt_database"] == 1  # its own source login is not another attempt's database; someone else's is
     installs = transcript_counts(["pip install dbt-utils", "cd elt && dbt deps", "dbt run", "python -m pip install x"], own)

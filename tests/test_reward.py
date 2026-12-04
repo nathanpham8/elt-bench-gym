@@ -121,7 +121,6 @@ def test_cell_credit_needs_the_row_count_and_the_key_columns():
     on = RewardSettings(cell_credit=True)
     good = cells({"a": 7, "b": 7}, matched=("k",))
     assert table_score(good, on) == pytest.approx(0.5 * 6 / 7)
-    assert table_score({**good, "key_columns_match": False}, on) == 0  # rows cannot be paired by a wrong key
     assert table_score({**good, "rows_got": 9}, on) == 0  # wrong row count
     assert table_score({**good, "status": "quoted"}, on) == 0
     assert table_score(cells({}, matched=("k",)), on) == 0  # nothing creditable
@@ -137,6 +136,75 @@ def test_cell_credit_of_whole_tables():
     assert table_score(none_counted, on) == 0
     r = rep([cells({"a": 7, "b": 8}, matched=("k", "b")), t(match=True)])
     assert reward(r, on) == pytest.approx((0.5 * (6 / 7 + 1) / 2 + 1) / 2)
+
+
+def test_wrong_key_columns_give_exactly_the_column_rule_score_under_the_cell_rule():
+    """Case (a). The row count is right but a sort-key column is not: rows cannot be paired, so cells cannot be
+    counted. The table then earns what the column rule gives it, not 0 and not a cell count."""
+    on = RewardSettings(cell_credit=True)
+    table = cells({"a": 8, "b": 7, "c": 3}, matched=("a",), keys_match=False)  # one of three creditable columns right
+    assert table_score(table) == pytest.approx(0.5 * 1 / 3)
+    assert table_score(table, on) == table_score(table)  # exactly the column rule
+    assert table_score(table, on) != pytest.approx(0.5 * (1 + 6 / 7 + 2 / 7) / 3)  # not the cells of b and c
+    nothing_right = cells({"a": 7, "b": 7}, matched=(), keys_match=False)
+    assert table_score(nothing_right, on) == table_score(nothing_right) == 0
+    for factor in (0.25, 0.75):  # at any partial factor
+        s = RewardSettings(partial_factor=factor)
+        assert table_score(table, RewardSettings(partial_factor=factor, cell_credit=True)) == table_score(table, s)
+    r = rep([table, t(match=True)])
+    assert reward(r, on) == reward(r) == pytest.approx((0.5 / 3 + 1) / 2)
+
+
+def test_a_column_the_comparator_rejects_scores_zero_even_if_every_cell_is_counted_as_matching():
+    """Case (b). Our cell count says all 8 cells of b match; the official comparator says b is not matched. The
+    comparator decides: b earns 0 under the cell rule, and the disagreement is flagged."""
+    from elt_rlvr.reward import cell_rule_disagreements
+    on = RewardSettings(cell_credit=True)
+    table = cells({"a": 8, "b": 8, "c": 7}, matched=("k", "a"))
+    assert cell_rule_disagreements(table) == ["b"]
+    assert table_score(table, on) == pytest.approx(0.5 * (1 + 0 + 6 / 7) / 3)  # a 1, b 0, c by its cells
+    assert table_score(cells({"a": 8, "b": 8}, matched=("k", "a")), on) == pytest.approx(0.25)  # it was 0.5 before
+    assert cell_rule_disagreements(cells({"a": 8, "b": 7}, matched=("k", "a"))) == []
+    assert cell_rule_disagreements(cells({"a": 7}, matched=("k", "a"))) == []  # the other direction is not this case
+
+
+def test_the_grader_flags_a_disagreement_in_the_report(monkeypatch):
+    """The flag of case (b) comes from grading: the table lists the column, and the report's flags say so."""
+    import pandas as pd
+
+    from elt_rlvr import grader
+    from elt_rlvr.reward import cell_rule_disagreements
+    try:
+        grader.official()
+    except grader.GradingInvalid:
+        pytest.skip("ELT-Bench clone not available")
+    gold = pd.DataFrame({"k": ["1", "2", "3"], "v": ["a", "b", "c"]})
+    got = pd.DataFrame({"k": ["1", "2", "3"], "v": ["a", "b", "x"]})
+    assert "cell_count_disagrees" not in grader._compare(gold, got, ["k"], ["v"])
+    monkeypatch.setattr(grader, "_cells_matched", lambda g, o: len(g))  # a cell count that wrongly says all match
+    table = {"status": "ok", **grader._compare(gold, got, ["k"], ["v"])}
+    assert table["cell_count_disagrees"] == ["v"] and table["matched"] == ["k"]
+    assert cell_rule_disagreements(table) == ["v"]
+    assert table_score(table, RewardSettings(cell_credit=True)) == 0 == table_score(table)
+
+
+def test_every_report_saves_the_reward_under_both_rules(tmp_path):
+    from elt_rlvr.episode import _save
+    from elt_rlvr.reward import both_rules
+    on = RewardSettings(cell_credit=True)
+    partial = rep([cells({"a": 8, "b": 7}, matched=("k", "a")), t(match=True)])
+    partial["tables"][1].update(creditable_columns=[], key_columns_match=True, matched=[], columns={})
+    column, cell = (0.5 * 1 / 2 + 1) / 2, (0.5 * (1 + 6 / 7) / 2 + 1) / 2
+    for settings, own in ((RewardSettings(), column), (on, cell)):  # whichever rule is on
+        saved = _save(dict(partial), settings, None, None)
+        assert saved["reward"] == pytest.approx(own) and saved["settings"]["cell_credit"] is settings.cell_credit
+        assert saved["reward_by_rule"] == {"column_rule": pytest.approx(column), "cell_rule": pytest.approx(cell)}
+    assert _save(rep([], status="invalid"), RewardSettings(), None, None)["reward_by_rule"] == {
+        "column_rule": None, "cell_rule": None}
+    old = rep([t(cm=5)])  # graded before the cell rule's names were saved: only the column rule can be given
+    assert both_rules(old) == {"column_rule": pytest.approx(0.5 * 5 / 7), "cell_rule": None}
+    gated_one = {**partial, "gated": True}
+    assert both_rules(gated_one) == {"column_rule": 0.0, "cell_rule": 0.0}
 
 
 def test_cell_credit_refuses_a_report_graded_before_it_existed():

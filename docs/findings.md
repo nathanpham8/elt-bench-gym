@@ -543,7 +543,8 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
   human_resources on Snowflake with a role and a token per attempt. One batch reached the optimizer step with
   rewards 1 and 0, advantages +0.5 and -0.5. Nothing has been sampled or trained on Tinker in step 4 yet.
 - `EltEnvGroupBuilder` now frees every attempt it ever started, not only the last group: the cookbook's retry
-  strategies call `make_envs` again on the same builder. We still run fail-fast.
+  strategies call `make_envs` again on the same builder. We still run fail-fast (replaced later on Dec 4 by our
+  own strategy, `KeepValid`, which calls `make_envs` once per group; see the review entry below).
 
 
 ### Step 4 on Tinker: first RL steps (2026-12-04)
@@ -590,3 +591,69 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
 - `scripts/sensitivity_table.py`: saved reports rescored under candidate weights, overflow penalty and bypass gate.
 - `cell_credit` (off by default): a column counts by its cells, with a constant guess taken out. Reports now name
   the creditable columns and say whether the key columns match. Not compared against the column rule yet.
+
+### Review before the paid run: what was fixed (2026-12-04)
+- Expected `--kind local` to be used for scripted attempts only. Saw that nothing stopped a sampled model from
+  getting it: its commands would run on the host with every secret of `.env`, the answer key and the solution in
+  reach. Changed: `train.config` and the three scripts refuse it for a model (`backends.refuse_host_for_model`).
+- Expected one failed attempt to cost one attempt. Saw the loop's fail-fast end the whole run on any exception:
+  a grading failure of ours, one sampling error, a container that would not start, and an attempt that made a
+  file of its own project unreadable (the rebuild check's copy raised). Changed: our own rollout strategy
+  (`KeepValid`) through the loop's setting `rollout_error_tolerance`. Invalid only for a failure of ours, marked
+  with the reason and left out; a batch trains with at least half its attempts valid, else it is skipped; three
+  skipped batches in a row stop the run. An error from the attempt's own reply or files keeps the reward reached.
+- Expected the rebuild check to be harmless. Saw it follow a link the attempt had put in place of `profiles.yml`
+  and overwrite a file outside the workspace. Changed: the copy takes regular files only, never follows a link,
+  creates every file new inside its own area, has a time limit, and any error is the logged result `error`.
+- Expected the spending guards to bound a run. Saw that they bound one group's training, after sampling. Added a
+  cap for the whole run (`--max-run-dollars`, sampling plus training, checked before each batch, clean stop).
+- `--resume` had never been run. Tested with the stand-in: a run stopped after its second batch samples its third
+  from the state saved after the second. Not run against Tinker.
+- Cell rule, two cases corrected. Wrong key columns with the right row count: it gave 0, now the column-rule
+  score. A column the official comparator rejects while our count says every cell matches: it gave the column
+  full credit, now 0, and the report is flagged. Every report now saves the reward under both rules.
+
+### Known limits, not fixed (2026-12-04)
+Each was found in the same review and left as it is. Verified by running unless it says "read only".
+- Query history (Snowflake, per_attempt mode; not the local container). All attempts log in as one user, and that
+  user sees its own query history under every role: an attempt can read the SQL other attempts and earlier runs
+  executed. The cheat-attempt log now counts it (`query_history_reads`, and `query_history` in the transcript).
+- A statement left running (Snowflake, per_attempt; read only). Seal does not wait for or cancel a statement the
+  attempt left running, so a table can change while it is graded; the account's statement timeout is two days.
+- Wall clock (read only). The 30-minute limit is checked between turns. One reply with many slow commands, each
+  up to 10 minutes, holds its attempt and its batch past it.
+- Disk (read only). An attempt's workspace and warehouse folder are host folders without a quota. One attempt can
+  fill the disk and take Docker and Airbyte down with it.
+- Reward below 0. An attempt that scores 0 and runs out of context gets -0.1, while a gated attempt that runs out
+  of context gets 0: the order of those two is backwards, and "between 0 and 1" is not exact.
+- Tool parameters. The renderer parses a parameter that looks like JSON: `1.50` is written as `1.5`, a JSON file
+  is re-indented, a file loses its final newline. A changed reply also starts a new training example.
+- Speed on Snowflake. The progress check after every turn opens a new connection: about 4 seconds per turn,
+  almost 6 of the 30 minutes at 80 turns (measured once).
+- Table names differing only in case (read only). With both POSITIONS and "positions" in the schema, our grader
+  may read one and the official evaluator the other.
+- Single-valued columns. Only all-0 and all-NULL columns are excluded from partial credit. 279 of 1,965 creditable
+  columns in the official answer keys hold one other single value; none in human_resources or wall_fasteners.
+- Redaction. Files over 50 MB and unreadable files are skipped, an encoded copy of a secret is not recognized,
+  and a run killed in the middle of a batch leaves that batch's exports unredacted until the next record is written.
+- After a crash. A killed run can leave attempt tokens behind; they count toward the 15 tokens Snowflake allows
+  per user until a sweep removes them, so the next group may fail to start (before any sampling).
+
+### Column rule against cell rule on saved results (2026-12-04)
+`scripts/compare_credit.py`, thresholds fixed before it ran. Rescored: the 7 scripted cases, 79 operator mutants
+and 12 hand-written mutants of wall_fasteners, and 42 saved model attempts (31 with per-column cell counts: 23
+on human_resources, 8 on wall_fasteners). The default stays the column rule.
+- Expected the cell rule to never score below the column rule and to leave the fixed points alone. Saw that:
+  oracle 1, do-nothing, constants and the gated case 0, copy-only unchanged, no case lower, no partly right table
+  at 0.5 (highest 0.482), and no column where our cell count and the official comparator disagree (280 tables).
+- Expected it to separate mutants the column rule ties. Saw 29 of the 34 operator mutants tied at 0.714 move, to
+  five values between 0.723 and 0.741; distinct rewards among the 79 go from 7 to 18. It also reverses 77 pairs:
+  a mutant with several columns wrong in one or two rows passes mutants with one column wrong in every row.
+- Expected the same on model attempts. Saw less: 5 of 42 rewards change. In one group one tie breaks and one new
+  tie appears; no group has more distinct rewards than before. On human_resources one wrong column of 8 earned
+  any credit: the others match no more cells than a constant guess.
+- Saw a weak spot: `own_brand_fit_pct` has 5 expected values, one 0 and one NULL. 61% of the cell credit this
+  column earned comes from those two cells, and in 15 of 32 cases they are the only cells that match (0.25 each).
+  All-0 and all-NULL columns are excluded from credit; single cells that are 0 or NULL are not.
+- The partial factor in the sensitivity table (0, 0.25, 0.5, 0.75; 50 saved attempts, 6 groups): the share of
+  non-constant groups does not move. At 0 the order changes in three groups (new ties), at 0.75 in one.

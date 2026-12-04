@@ -9,7 +9,12 @@ rl.train.main, unchanged (elt_rlvr/train.py says what is ours).
 
 Decided settings (elt_rlvr.train.Run): human_resources, transform-only, isolation per_attempt, Qwen/Qwen3.6-35B-A3B
 with thinking off, group size 8, one group per batch, loss importance_sampling, LoRA rank 32, learning rate 1e-5,
-the cookbook's Adam, fail-fast on rollout errors. The turn cap and the number of batches are arguments.
+the cookbook's Adam. The turn cap and the number of batches are arguments.
+
+An attempt that fails for a reason of ours (it cannot be started or graded, or its sampling call fails) is invalid:
+marked with the reason and left out of training. A batch trains with at least 4 valid attempts of 8, else it is
+skipped; three skipped batches in a row stop the run. --max-run-dollars caps the whole run. Both stops are clean
+(exit code 3) and the run can be continued with --resume.
 
 The run folder gets: run.json (settings and outcome), batch_NNNNNN/batch.json (rewards, advantages, constant-reward
 and dropped groups, training metrics, sampler path before and after, every attempt's report), each attempt's own
@@ -34,6 +39,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from elt_rlvr import train  # noqa: E402
+from elt_rlvr.backends import HostBackendRefused, refuse_host_for_model  # noqa: E402
 from elt_rlvr.settings import ISOLATION  # noqa: E402
 
 
@@ -69,10 +75,21 @@ def main() -> int:
     ap.add_argument("--max-group-dollars", type=float, default=0,
                     help="stop before the training step if sampling one group plus training on it would cost more "
                          "than this at list price (0: no limit)")
+    ap.add_argument("--max-run-dollars", type=float, default=d.max_run_dollars,
+                    help="stop cleanly before a batch if the whole run (sampling plus training, at list price, resumed "
+                         "parts included) has reached this, or one more batch like its most expensive would pass it "
+                         "(0: no limit)")
+    ap.add_argument("--min-valid-attempts", type=int, default=None,
+                    help="a group is trained on with at least this many valid attempts, else its batch is skipped "
+                         "(default: half the group, rounded up)")
     ap.add_argument("--print-rollouts", action="store_true", help="let the loop log the full text of sampled attempts")
     ap.add_argument("--resume", action="store_true", help="continue a run that already has checkpoints in --out")
     ap.add_argument("--dry-run", action="store_true", help="build the settings and print them; no Tinker call")
     args = ap.parse_args()
+    try:  # before anything is started or sampled, and for --dry-run too
+        refuse_host_for_model(args.kind)
+    except HostBackendRefused as e:
+        ap.error(str(e))
 
     run = train.Run(
         out=str(args.out.expanduser().resolve()), task=args.task, kind=args.kind, isolation=args.isolation,
@@ -80,6 +97,7 @@ def main() -> int:
         batches=args.batches, max_turns=args.max_turns, wall_clock_minutes=args.wall_clock_minutes,
         learning_rate=args.learning_rate, remove_constant_reward_groups=args.remove_constant_reward_groups,
         max_training_dollars=args.max_training_dollars or None, max_group_dollars=args.max_group_dollars or None,
+        max_run_dollars=args.max_run_dollars or None, min_valid_attempts=args.min_valid_attempts,
         print_rollouts=args.print_rollouts)
     train.check_out(Path(run.out), args.resume)
     config = train.config(run)
@@ -95,13 +113,23 @@ def main() -> int:
         print("dry run: nothing sampled, nothing trained, nothing written")
         return 0
     load_env_file()
+    stopped = None
     try:
         records = asyncio.run(train.train(run, resume=args.resume))
     finally:
         if (Path(run.out) / train.RUN).is_file():
             print(train.describe(train.finish(run.out)))
+            summary = json.loads((Path(run.out) / train.RUN).read_text())
+            stopped = summary.get("stopped")
+            print(f"spent at list price: ${summary.get('spent', {}).get('dollars_at_list_price')}; batches skipped: "
+                  f"{summary.get('batches_skipped')}; invalid attempts: {summary.get('invalid_attempts')}")
+            if stopped:
+                print(f"RUN STOPPED {stopped}\nweights last saved: {summary.get('last_saved_sampler_path')}\n"
+                      f"to go on: the same command with --resume")
             print(f"run folder: {run.out}")
-    return 0 if records and all(r["status"] == "trained" for r in records) else 2
+    if stopped:
+        return 3
+    return 0 if len(records) == run.batches and all(r["status"] == "trained" for r in records) else 2
 
 
 if __name__ == "__main__":

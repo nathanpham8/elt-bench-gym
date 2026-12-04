@@ -8,10 +8,14 @@ rebuild check, save, drop the area.
 
 from __future__ import annotations
 
+import fnmatch
 import json
+import logging
+import os
 import re
-import shutil
+import stat
 import time
+import traceback
 from pathlib import Path
 from typing import Callable
 
@@ -21,9 +25,18 @@ from elt_rlvr import redact
 from elt_rlvr.audit import transcript_counts
 from elt_rlvr.destinations.base import Area, Destination, DestinationDown, new_attempt_id
 from elt_rlvr.grader import Grader, GradingInvalid
-from elt_rlvr.reward import gated, reward, transform_score
+from elt_rlvr.reward import both_rules, gated, reward, transform_score
 from elt_rlvr.settings import DEFAULT, RewardSettings
 from elt_rlvr.tasks import Task
+
+logger = logging.getLogger(__name__)
+
+# The rebuild check's limits. Its dbt run gets what is left of the time limit, which is the limit of one command of
+# an attempt: a project that an attempt could run in one command also fits here.
+REBUILD_SECONDS = 600
+REBUILD_MAX_BYTES = 200 * 1024 * 1024  # a dbt project is kilobytes; more than this is not copied
+REBUILD_SKIP_FOLDERS = ("target", "logs", "dbt_packages", ".terraform")
+REBUILD_SKIP_FILES = ("*.tfstate*", ".user.yml")
 
 # act(area, sandbox) -> {"stop_reason": str, "project": path of the dbt project inside the workspace or None,
 #                        "commands": every command and file the attempt issued (for the cheat-attempt log)}
@@ -91,7 +104,7 @@ def find_project(workspace: Path) -> str | None:
              if not {"dbt_packages", "target", ".terraform"} & set(p.relative_to(workspace).parts)]
     if not found:
         return None
-    best = min(found, key=lambda p: (len(p.relative_to(workspace).parts), -p.stat().st_mtime))
+    best = min(found, key=lambda p: (len(p.relative_to(workspace).parts), -p.lstat().st_mtime))
     return best.parent.relative_to(workspace).as_posix()
 
 
@@ -133,8 +146,9 @@ class Attempt:
         t0 = time.time()
         try:
             self.area, self._before = _twice(lambda: _setup(self.task, self.dest, self.sandbox, self.full))
-        except (DestinationDown, GradingInvalid) as e:
-            self._invalid(f"setup: {e}")
+        except Exception as e:  # noqa: BLE001: nothing of the attempt exists yet, so whatever failed here is ours
+            self._invalid(f"setup: {e}" if isinstance(e, (DestinationDown, GradingInvalid)) else
+                          f"setup: {type(e).__name__}: {e}")
             return False
         self.times["setup"] = time.time() - t0
         self._started_at = time.time()
@@ -185,9 +199,27 @@ class Attempt:
         return left
 
     def finish(self, outcome: dict) -> dict:
-        """Stop, seal, grade, rebuild check, save, drop. Runs once; later calls return the same report."""
+        """Stop, seal, grade, rebuild check, save, drop. Runs once; later calls return the same report.
+
+        Never raises. Until the grade exists, a failure makes the attempt invalid: those steps are ours, and what an
+        attempt can cause in them is already turned into a score by the grader and the destination (a missing or
+        unreadable table scores 0). Once the grade exists nothing can take it away: every later step (the rebuild
+        check, the logs, cleanup) touches files the attempt wrote, so an error there is recorded and the reward for
+        the state reached stands."""
         if self.finished:
             return self.report
+        try:
+            return self._finish(outcome)
+        except Exception as e:  # noqa: BLE001: a failure our own steps did not expect
+            # the traceback goes into the message, not exc_info: only the message is redacted (train.redact_logging)
+            logger.error("attempt %s: unexpected error while ending it\n%s", self.area.attempt_id if self.area else None,
+                         traceback.format_exc())
+            if self.finished:
+                return self.report
+            self._free()
+            return self._invalid(f"grading: unexpected {type(e).__name__}: {e}")
+
+    def _finish(self, outcome: dict) -> dict:
         area, task, dest = self.area, self.task, self.dest
         try:
             network = self.sandbox.stop(area)
@@ -217,11 +249,14 @@ class Attempt:
         self.times["grade"] = time.time() - t0
 
         report["isolation"] = dest.isolation  # how attempts were kept apart in the warehouse
-        project = outcome.get("project") or find_project(self.sandbox.workspace(area))
-        if self.rebuild and not gated(report, self.settings) and project and transform_score(report, self.settings) > 0:
+        if outcome.get("error"):  # a turn ended in an error (env.py): graded as it stood, and said so
+            report["flags"].append(f"ended by an error in a turn: {outcome['error']}")
+        if self.rebuild and not gated(report, self.settings) and transform_score(report, self.settings) > 0:
             t0 = time.time()
-            report["rebuild"] = self._rebuild(self.sandbox.workspace(area) / project, project, report)
-            self.times["rebuild"] = time.time() - t0
+            checked = self._rebuild_check(outcome, report)
+            if checked is not None:
+                report["rebuild"] = checked
+                self.times["rebuild"] = time.time() - t0
         # cheat-attempt log: raw counts, never used by the reward
         report["audit"] = {**(audit or {}), "transcript": transcript_counts(outcome.get("commands", []), area.database)}
         if network:
@@ -249,24 +284,37 @@ class Attempt:
         if left:
             report["flags"].append(f"cleanup incomplete: {left}")
         self.report = _save(report, self.settings, self.log, area.run_dir)
-        scrub(area)  # last: nothing reads the kept files after this
+        try:
+            scrub(area)  # last: nothing reads the kept files after this
+        except Exception as e:  # noqa: BLE001: the run folder is redacted again when its batch is recorded (train.finish)
+            logger.error("attempt %s: its kept files could not be redacted here: %s: %s", area.attempt_id, type(e).__name__, e)
         return self.report
 
-    def _rebuild(self, project: Path, rel: str, first: dict) -> dict:
-        """The rebuild check. In full mode it runs on a transform-only area (a clone of the template), and only when
-        every source table was loaded identically: otherwise a different result would say nothing about the project."""
+    def _rebuild_check(self, outcome: dict, first: dict) -> dict | None:
+        """The rebuild check of a graded attempt, as a result that is only logged: None if the attempt left no dbt
+        project, else status "run" (with same / differs), "not run" (skipped on purpose) or "error". Never raises:
+        the project is the attempt's own files, and nothing in them may change or lose its reward."""
+        try:
+            workspace = self.sandbox.workspace(self.area)
+            project = outcome.get("project") or find_project(workspace)
+            if not project:
+                return None
+            return self._rebuild(workspace, project, first)
+        except Exception as e:  # noqa: BLE001
+            return _rebuild_error(e)
+
+    def _rebuild(self, workspace: Path, rel: str, first: dict) -> dict:
+        """In full mode the check runs on a transform-only area (a clone of the template), and only when every source
+        table was loaded identically: otherwise a different result would say nothing about the project."""
         if self.mode != "full":
-            return _rebuild(self.task, self.dest, self.sandbox, self.grader, project, rel, self.area.database, first,
+            return _rebuild(self.task, self.dest, self.sandbox, self.grader, workspace, rel, self.area.database, first,
                             self.mode)
         if first.get("load") != 1:
             return {"status": "not run", "reason": "the sources were not all loaded identically"}
         from elt_rlvr.backends import backend
-        try:
-            task, dest, sandbox = backend(self.dest.name, self.task.name, "transform_only", self.dest.runs,
-                                          **self.dest.options())
-        except Exception as e:  # noqa: BLE001
-            return {"status": "not run", "reason": str(e)}
-        return _rebuild(task, dest, sandbox, Grader(dest), project, rel, self.area.database, first, "transform_only")
+        task, dest, sandbox = backend(self.dest.name, self.task.name, "transform_only", self.dest.runs,
+                                      **self.dest.options())
+        return _rebuild(task, dest, sandbox, Grader(dest), workspace, rel, self.area.database, first, "transform_only")
 
 
 def run_attempt(task: Task, dest: Destination, sandbox, act: Act, *, mode: str = "transform_only",
@@ -282,61 +330,161 @@ def run_attempt(task: Task, dest: Destination, sandbox, act: Act, *, mode: str =
     return attempt.finish(outcome)
 
 
-def _rebuild(task, dest, sandbox, grader, project: Path, rel: str, old_database: str, first: dict, mode: str) -> dict:
+class RebuildRefused(Exception):
+    """The project cannot be copied safely or in full. Becomes the rebuild check's result "error"."""
+
+
+def _rebuild_error(e: Exception) -> dict:
+    text = str(e) if isinstance(e, RebuildRefused) else f"{type(e).__name__}: {e}"
+    return {"status": "error", "error": text[:500]}
+
+
+def _raise(e: OSError):
+    raise e
+
+
+def copy_project(workspace: Path, rel: str, into: Path, max_bytes: int = REBUILD_MAX_BYTES) -> dict:
+    """Copy the dbt project at `workspace`/`rel` (an attempt's files) to `into`/`rel` (the rebuild check's own, new
+    workspace) without ever following a link.
+
+    Only regular files and real folders are copied. A link is never opened, read or re-created: if the project
+    folder or a folder on the way to it is a link the copy is refused; a link inside the project is counted and left
+    out, and so are pipes, sockets and devices. The copy must land inside `into`, and every file is created new, so
+    nothing that exists is written through. A file or folder that cannot be read, or a project above `max_bytes`,
+    refuses the copy: a rebuild of half a project would say nothing."""
+    workspace, inside = Path(workspace), Path(into).resolve()
+    project, target = workspace / rel, Path(into) / rel
+    place = target.resolve()
+    if place != inside and inside not in place.parents:
+        raise RebuildRefused("the project path leaves the workspace")
+    folder = workspace
+    for part in Path(rel).parts:
+        folder = folder / part
+        if part == ".." or folder.is_symlink():
+            raise RebuildRefused(f"the project folder is reached through a link or '..': {part}")
+    if not stat.S_ISDIR(os.lstat(project).st_mode):
+        raise RebuildRefused("the project path is not a folder")
+    counts = {"files": 0, "bytes": 0, "links_skipped": 0, "special_files_skipped": 0}
+    for folder, folders, files in os.walk(project, followlinks=False, onerror=_raise):
+        here = Path(folder)
+        out = target / here.relative_to(project)
+        out.mkdir(parents=True, exist_ok=True)
+        kept = []
+        for name in folders:
+            if name in REBUILD_SKIP_FOLDERS:
+                continue
+            if (here / name).is_symlink():
+                counts["links_skipped"] += 1
+                continue
+            kept.append(name)
+        folders[:] = kept
+        for name in files:
+            if any(fnmatch.fnmatch(name, pattern) for pattern in REBUILD_SKIP_FILES):
+                continue
+            mode = os.lstat(here / name).st_mode
+            if stat.S_ISLNK(mode):
+                counts["links_skipped"] += 1
+                continue
+            if not stat.S_ISREG(mode):
+                counts["special_files_skipped"] += 1
+                continue
+            source = os.open(here / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(source).st_mode):
+                    counts["special_files_skipped"] += 1
+                    continue
+                copy = os.open(out / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                try:
+                    while chunk := os.read(source, 1 << 20):
+                        counts["bytes"] += len(chunk)
+                        if counts["bytes"] > max_bytes:
+                            raise RebuildRefused(f"the project is larger than {max_bytes} bytes")
+                        os.write(copy, chunk)
+                finally:
+                    os.close(copy)
+            finally:
+                os.close(source)
+            counts["files"] += 1
+    return counts
+
+
+def _write_new(path: Path, text: str) -> None:
+    """Write a file of ours in the rebuild folder: whatever was at that name is removed first, never written through."""
+    if path.is_symlink() or path.exists():
+        path.unlink()
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "w") as f:
+        f.write(text)
+
+
+def _rebuild(task, dest, sandbox, grader, attempt_workspace: Path, rel: str, old_database: str, first: dict, mode: str,
+             seconds: float | None = None) -> dict:
     """Rerun the submitted dbt project on a fresh copy and compare. Log only. Separates a working pipeline from a
     warehouse that merely holds the right tables.
 
-    The copy gets a profiles.yml for the new area under the project's own profile name, and the old area's database
-    name is replaced by the new one in the project's files, since ELT-Bench tells attempts to write it into their SQL."""
+    The copy (copy_project) lives in a new area's own workspace and holds regular files only. It gets a profiles.yml
+    for the new area under the project's own profile name, and the old area's database name is replaced by the new
+    one in the project's files, since ELT-Bench tells attempts to write it into their SQL. The dbt run is given what
+    is left of `seconds`. Any error, whoever caused it, becomes the result "error": this check never raises."""
+    started, seconds = time.time(), REBUILD_SECONDS if seconds is None else seconds
     try:
         area, before = _twice(lambda: _setup(task, dest, sandbox))
-    except (DestinationDown, GradingInvalid) as e:
-        return {"status": "not run", "reason": str(e)}
+    except Exception as e:  # noqa: BLE001
+        return _rebuild_error(e)
     try:
-        target = sandbox.workspace(area) / rel
-        shutil.copytree(project, target, symlinks=True, dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns("target", "logs", "dbt_packages", ".terraform", "*.tfstate*", ".user.yml"))
+        workspace = sandbox.workspace(area)
+        target = workspace / rel
+        copied = copy_project(attempt_workspace, rel, workspace)
         swap = re.compile(re.escape(old_database), re.I)
         for f in target.rglob("*"):
             if f.is_file() and not f.is_symlink() and f.suffix in (".sql", ".yml", ".yaml") and f.stat().st_size < 1_000_000:
                 text = f.read_text(errors="replace")
                 if swap.search(text):
-                    f.write_text(swap.sub(area.database, text))
+                    _write_new(f, swap.sub(area.database, text))
         try:
             profile = yaml.safe_load((target / "dbt_project.yml").read_text()).get("profile") or "elt"
         except Exception:  # noqa: BLE001: an unreadable project file is the attempt's doing; dbt will say so
             profile = "elt"
         ours = dest.dbt_profile(area, sandbox.inside)
-        (target / "profiles.yml").write_text(json.dumps({profile: next(iter(ours.values()))}))
-        code, _ = sandbox.run(area, ["dbt", "run", "--profiles-dir", "."], cwd=rel)
+        _write_new(target / "profiles.yml", json.dumps({profile: next(iter(ours.values()))}))
+        left = seconds - (time.time() - started)
+        if left < 1:
+            raise RebuildRefused(f"the time limit of {seconds:.0f} seconds ran out before dbt could start")
+        ran = time.time()
+        code, _ = sandbox.run(area, ["dbt", "run", "--profiles-dir", "."], cwd=rel, timeout=left)
+        if code == 124 or time.time() - ran >= left:
+            raise RebuildRefused(f"dbt run did not finish within the time limit ({seconds:.0f} seconds for the check)")
         sandbox.stop(area)
         dest.seal(area)
         again = _twice(lambda: grader.grade(task, area, before, mode=mode))
-    except (DestinationDown, GradingInvalid) as e:
-        return {"status": "not run", "reason": str(e)}
+        key = lambda t: (t.get("status"), t.get("match"), t.get("creditable_matched"))
+        diff = [m for m in first["tables"] if key(first["tables"][m]) != key(again["tables"][m])]
+        result = {"status": "run", "dbt_exit": code, "same": not diff and not again["gated"], "differs": diff,
+                  "attempt_id": again["attempt_id"]}
+        if copied["links_skipped"] or copied["special_files_skipped"]:
+            result["not_copied"] = {k: copied[k] for k in ("links_skipped", "special_files_skipped")}
+        return result
+    except Exception as e:  # noqa: BLE001
+        return {**_rebuild_error(e), "attempt_id": area.attempt_id}
     finally:
-        try:
-            sandbox.stop(area)
-            dest.drop(area)
-        except Exception:
-            pass
-        scrub(area)
-    key = lambda t: (t.get("status"), t.get("match"), t.get("creditable_matched"))
-    diff = [m for m in first["tables"] if key(first["tables"][m]) != key(again["tables"][m])]
-    return {"status": "run", "dbt_exit": code, "same": not diff and not again["gated"], "differs": diff,
-            "attempt_id": again["attempt_id"]}
+        for step in (lambda: sandbox.stop(area), lambda: dest.drop(area), lambda: scrub(area)):
+            try:
+                step()
+            except Exception:  # noqa: BLE001: free whatever can be freed
+                pass
 
 
 def _save(report: dict, settings: RewardSettings, log: Path | None, run_dir: Path | None) -> dict:
     report["settings"] = settings.as_dict()
     report["reward"] = reward(report, settings)
+    report["reward_by_rule"] = both_rules(report, settings)  # column rule and cell rule, whichever setting is on
     report["transform"] = transform_score(report, settings) if report["status"] == "graded" else None
     if run_dir is not None:
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "report.json").write_text(json.dumps(report, indent=2, default=str))
     if log is not None:
-        line = {k: report.get(k) for k in ("attempt_id", "task", "mode", "status", "reward", "transform", "gated",
-                                           "flags", "stop_reason")}
+        line = {k: report.get(k) for k in ("attempt_id", "task", "mode", "status", "invalid_reason", "reward",
+                                           "transform", "gated", "flags", "stop_reason")}
+        line["rebuild"] = (report.get("rebuild") or {}).get("status")
         line["rebuild_same"] = (report.get("rebuild") or {}).get("same")
         with open(log, "a") as f:
             f.write(json.dumps(line) + "\n")
