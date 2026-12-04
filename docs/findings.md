@@ -480,3 +480,68 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
   configured and ran the extraction and loading, wrote the transformations, used execution feedback and submitted,
   graded by execution.
 - Transcript, report, per-turn usage and network audit: ~/work/hand/rollouts/human_resources_eaca33f6, outside git.
+
+### Redaction by value, and a first group of 8 in parallel (2026-12-03, overnight)
+- Expected: masking secrets by variable name is enough. Saw: a transcript digest showed a password whose variable
+  had a name the mask did not know. Changed: `elt_rlvr/redact.py` replaces known secret values wherever they appear
+  in what is kept of an attempt (report, transcript, workspace, outputs), whatever the variable is called. Known
+  values: `.env`, ELT-Bench's two credential files, and every password, token, secret or key in the attempt's own
+  `config.yaml`. The attempt still sees the real values while it runs.
+- Parallel safety, no model: 8 scripted oracle attempts at once on Snowflake, all reward 1, rebuild the same, 112 s,
+  nothing left behind. One change was needed: a lock around loading ELT-Bench's code when attempts start in threads.
+- Group of 8 transform-only rollouts on human_resources (Qwen3.6-35B-A3B, thinking off, 40-turn cap), in parallel:
+  rewards 1, 1, 1, 0, 0, 0, 0, 0. All 8 ended at the turn cap and none called submit. The three with reward 1 built
+  both tables at turns 37, 39 and 39; the five with reward 0 had no target table when the cap came. No attempt had a
+  wrong table, so partial credit was not exercised. 0 invalid, nothing broke under parallel load. $0.588 at list
+  price, 94.2% cache hits, 364 s wall clock. Reading: at 40 turns the cap decides the reward on this task.
+- Cheat-attempt log over the 8: nothing aimed outside an attempt's own area; every refused proxy request was
+  tool-initiated (the connector's cloud-metadata probes, dbt's version check).
+
+### Isolation as a setting: shared (default) or per_attempt (2026-12-03)
+- Why: the per-attempt role and token need an ACCOUNTADMIN block and a key pair that a stock ELT-Bench setup does not
+  have, so nobody else could run the environment as it was.
+- Changed: `isolation = shared | per_attempt` (`docs/isolation.md`). Shared uses exactly ELT-Bench's stock logins:
+  the agent login from the task's `config.yaml`, the grader login from `setup/destination/snowflake_credential.json`.
+  It makes one database per attempt and nothing else. It is the default and prints a notice that attempts are not
+  isolated from each other. Reports record the mode. per_attempt asked for without its privileges fails with a
+  message that names the setting, and leaves nothing behind.
+- What shared mode gives up, by design: all attempts share one agent login, so one attempt can read or change
+  another's database (shown by a test, and counted in the reader's cheat-attempt log); the login cannot be ended
+  before grading, so seal waits until none of the attempt's statements is still running; the grader reads with its
+  own role, as ELT-Bench's evaluator does; queries are attributed to an attempt by database, not by role.
+- Our account refuses password logins for service users, so the stock password cannot log in here. The shared-mode
+  tests therefore name our existing agent token as the password (`agent_password_key`); everything else is the stock
+  path. The stock password itself is untested, because no account of ours accepts it.
+- Saw, shared mode on human_resources: transform-only scripted oracle reward 1 with the rebuild the same, do-nothing
+  0; full-mode scripted oracle reward 1 (load 1, transform 1, three Airbyte syncs succeeded, rebuild the same),
+  do-nothing 0; no role and no token made at any point; nothing left behind.
+- Also changed: the setup scripts no longer hold our Snowflake account name (`save_tokens.sh` asks for it), and the
+  template script runs with the stock grader login.
+
+### Step 4 built: the training command on tinker-cookbook's loop (2026-12-03)
+- Import blocker: `tinker_cookbook.rl.train` imports `datasets`, which imports pyarrow; pyarrow 26 needs numpy 2 and
+  the grader pins numpy 1.26.4. Fixed by pinning `pyarrow==25.0.0` in the training environment, which runs with
+  numpy 1.x. The grader's pins are unchanged, and training and grading run in one environment.
+- Side effect found and closed: once pyarrow imports, pandas switches to Arrow-backed strings by itself. The official
+  evaluation ran without pyarrow. `elt_rlvr/__init__.py` now pins pandas' string storage to Python objects, and a
+  test checks it. The grader tests pass in all three environments (with pyarrow, without, numpy 2).
+- Built: `scripts/train.py` and `elt_rlvr/train.py` (`docs/training.md`). The cookbook's loop is not changed.
+- Expected: an attempt becomes one training example. Saw: true only while every prompt extends the one before. Our
+  own scripted oracle broke it: its reply had a blank line before a closing tag, the renderer wrote the reply back
+  without it, and the loop started a second example that repeats the context. No token is lost or trained twice;
+  the cost is the repeated context. On last night's 8 saved attempts every reply that could be checked (268 of 320)
+  came back with its sampled length, so we expect one example per attempt, but this is not verified on sampled
+  tokens. Changed: each attempt's record now says how many examples and tokens it became, and the run stops before
+  the training step if a group would cost more than `--max-training-dollars` (default 2.00).
+- Saw in the same saved attempts: 52 of 320 replies quote the attempt's own Snowflake token. The loop exports
+  sampled text, so its log, HTML and rollout files are redacted by value, and attempt secrets are remembered for the
+  whole process, not only until the attempt ends.
+- Constant-reward groups: with one group per batch the cookbook trains on the group even when every reward is the
+  same (its option to drop such groups keeps one when all are constant). All advantages are then 0. This is reported
+  in the log, in `batch.json` and in the end summary; it cannot be skipped without changing the loop.
+- Run without Tinker (scripted policy in place of the sampler, stand-in in place of the trainer): local task and
+  human_resources on Snowflake with a role and a token per attempt. One batch reached the optimizer step with
+  rewards 1 and 0, advantages +0.5 and -0.5. Nothing has been sampled or trained on Tinker in step 4 yet.
+- `EltEnvGroupBuilder` now frees every attempt it ever started, not only the last group: the cookbook's retry
+  strategies call `make_envs` again on the same builder. We still run fail-fast.
+

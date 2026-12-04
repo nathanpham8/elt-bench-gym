@@ -40,6 +40,11 @@ class Destination(ABC):
     name: str
     display_name: str  # as prompts name the warehouse
     folds_unquoted_to: str | None = None  # "upper" for Snowflake: then a lower-case name can only come from quoting
+    isolation: str = "not_applicable"  # how attempts are kept apart (elt_rlvr.settings.ISOLATION); saved in reports
+
+    def options(self) -> dict:
+        """What elt_rlvr.backends.backend needs to build another destination like this one (the rebuild check)."""
+        return {}
 
     @abstractmethod
     def health(self, task: Task) -> None:

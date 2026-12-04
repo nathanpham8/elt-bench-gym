@@ -4,9 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-def backend(kind: str, task_name: str, mode: str, runs: Path):
+from elt_rlvr.settings import DEFAULT_ISOLATION
+
+
+def backend(kind: str, task_name: str, mode: str, runs: Path, isolation: str = DEFAULT_ISOLATION,
+            agent_password_key: str | None = None):
     """(task, destination, sandbox) for "local" (DuckDB, plain processes, credential-free) or "snowflake"
-    (per-attempt database, role and token; container with the network guard)."""
+    (a database per attempt; container with the network guard).
+
+    isolation (Snowflake only): "shared" runs with a stock ELT-Bench setup's own logins; "per_attempt" adds a role
+    and a token per attempt. agent_password_key (shared only) names a value in the environment or .env to use in
+    place of the password in the task's config.yaml."""
     if kind == "local":
         from elt_rlvr.destinations.duckdb import DuckDBDestination
         from elt_rlvr.sandbox import LocalSandbox
@@ -17,7 +25,7 @@ def backend(kind: str, task_name: str, mode: str, runs: Path):
         from elt_rlvr.destinations.snowflake import SnowflakeDestination
         from elt_rlvr.sandbox_docker import GuardedSandbox
         from elt_rlvr.tasks import load_official_task
-        dest = SnowflakeDestination(runs, mode=mode)
+        dest = SnowflakeDestination(runs, mode=mode, isolation=isolation, agent_password_key=agent_password_key)
         task = load_official_task(task_name, mode=mode, expected_root=SnowflakeDestination.gt_root())
         return task, dest, GuardedSandbox(dest, mode)
     raise ValueError(f"unknown backend {kind}")

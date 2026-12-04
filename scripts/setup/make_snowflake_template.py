@@ -1,9 +1,11 @@
 """Make the transform-only template for one task: database ELT_TPL_<TASK>, schema <TASK>, the task's source tables
 exactly as Airbyte loaded them, and nothing else. Built as a zero-copy clone of a database that passed the official
-Stage 1 content check (for human_resources: ELT_HAND, loaded by Airbyte on Nov 30). Owned by SYSADMIN, readable by no
-attempt role. Refuses to replace an existing template.
+Stage 1 content check (the same kind of database ELT-Bench's own --source_database option takes). Owned by the
+grader's role, readable by no agent role. Refuses to replace an existing template.
 
     python scripts/setup/make_snowflake_template.py human_resources --from ELT_HAND
+
+Uses ELT-Bench's stock grader login (setup/destination/snowflake_credential.json) unless --isolation per_attempt.
 """
 
 import argparse
@@ -12,14 +14,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from elt_rlvr.destinations.snowflake import SnowflakeDestination, ident  # noqa: E402
+from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION  # noqa: E402
 from elt_rlvr.tasks import load_official_task  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("task")
 ap.add_argument("--from", dest="source", required=True)
+ap.add_argument("--isolation", default=DEFAULT_ISOLATION, choices=ISOLATION)
 args = ap.parse_args()
 task = load_official_task(args.task, expected_root=SnowflakeDestination.gt_root())
-dest = SnowflakeDestination()
+dest = SnowflakeDestination(isolation=args.isolation)
+owner = ident(dest.grader_role)
 tpl, schema, src = dest.template(task), task.name.upper(), args.source.upper()
 with dest._grader() as con:
     cur = con.cursor()
@@ -35,8 +40,8 @@ with dest._grader() as con:
                               f"where table_schema = '{schema}'").fetchall():
             if t.upper() not in keep:
                 cur.execute(f"drop table {ident(tpl)}.{ident(schema)}.{ident(t)}")
-        cur.execute(f"grant ownership on all tables in schema {ident(tpl)}.{ident(schema)} to role SYSADMIN revoke current grants")
-        cur.execute(f"grant ownership on schema {ident(tpl)}.{ident(schema)} to role SYSADMIN revoke current grants")
+        cur.execute(f"grant ownership on all tables in schema {ident(tpl)}.{ident(schema)} to role {owner} revoke current grants")
+        cur.execute(f"grant ownership on schema {ident(tpl)}.{ident(schema)} to role {owner} revoke current grants")
         for t, n in task.source_rows.items():
             got = cur.execute(f"select count(*) from {ident(tpl)}.{ident(schema)}.{ident(t.upper())}").fetchone()[0]
             assert got == n, f"{t}: {got} rows, expected {n}"

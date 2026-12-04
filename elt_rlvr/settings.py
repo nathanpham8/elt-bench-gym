@@ -3,6 +3,18 @@ under other settings without rerunning anything (elt_rlvr.reward.recompute)."""
 
 from dataclasses import asdict, dataclass
 
+# How attempts are kept apart in the warehouse. Not a reward setting: it changes what an attempt can reach.
+# - "shared" (default): exactly the logins a stock ELT-Bench setup has. Every attempt still gets its own database,
+#   but all attempts use the same agent login, so one attempt can read or change another's database.
+# - "per_attempt": a role and a one-day token per attempt, limited to its own database. Needs our one-time
+#   ACCOUNTADMIN setup and the grader's key pair (docs/isolation.md).
+ISOLATION = ("shared", "per_attempt")
+DEFAULT_ISOLATION = "shared"
+
+# Dollars per million tokens for Qwen/Qwen3.6-35B-A3B: Tinker's list prices as recorded in docs/findings.md
+# (2026-12-01). Used only to report what a run cost; nothing is scored with them.
+PRICE = {"prompt": 0.45, "cached_prompt": 0.09, "sampled": 1.335, "trained": 1.177}
+
 
 @dataclass(frozen=True)
 class RewardSettings:

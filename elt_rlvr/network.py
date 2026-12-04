@@ -27,7 +27,8 @@ def snowflake_endpoints(login: dict) -> list[tuple[str, int]]:
         try:
             _SNOWFLAKE[account] = policy.discover_snowflake_endpoints({
                 "account": account, "user": login["SNOWFLAKE_GRADER_USER"], "password": login["SNOWFLAKE_GRADER_PAT"],
-                "_connection_role": "SYSADMIN", "_connection_warehouse": login["SNOWFLAKE_WAREHOUSE"]})
+                "_connection_role": login.get("SNOWFLAKE_GRADER_ROLE") or "SYSADMIN",
+                "_connection_warehouse": login.get("SNOWFLAKE_WAREHOUSE")})
         except policy.NetworkPolicyError as e:
             raise DestinationDown(f"cannot build the network allow-list: {e}") from None
     return _SNOWFLAKE[account]

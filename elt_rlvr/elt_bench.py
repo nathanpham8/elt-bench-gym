@@ -12,6 +12,7 @@ import ast
 import importlib
 import importlib.util
 import sys
+import threading
 from functools import lru_cache
 
 from elt_rlvr.tasks import TaskError, elt_bench_dir
@@ -19,7 +20,15 @@ from elt_rlvr.tasks import TaskError, elt_bench_dir
 PACKAGE = "elt_bench_common"
 
 
+_LOCK = threading.RLock()  # attempts start in parallel threads: load ELT-Bench's package once
+
+
 def common(name: str):
+    with _LOCK:
+        return _common(name)
+
+
+def _common(name: str):
     if PACKAGE not in sys.modules:
         folder = elt_bench_dir() / "agents/common"
         if not (folder / "__init__.py").is_file():

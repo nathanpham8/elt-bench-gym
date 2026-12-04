@@ -4,8 +4,9 @@ An RLVR environment for [ELT-Bench](https://github.com/uiuc-kang-lab/ELT-Bench),
 An attempt builds a data pipeline. We grade the warehouse it leaves behind by running ELT-Bench's own comparator
 on it, and turn that into a reward between 0 and 1.
 
-Status: the grader, the reward and the credential-free local test work. Snowflake attempts and the Tinker training
-step are next.
+Status: the grader, the reward, the credential-free local test, model attempts on Snowflake (transform-only and
+full) and the training command work. The training command has run end to end with Tinker's service replaced by a
+scripted stand-in; see `docs/training.md` for what has and has not been run on Tinker.
 
 ## Local test (no credentials)
 
@@ -70,8 +71,9 @@ settings without rerunning anything.
 
 ## Snowflake attempts and the model loop (credentialed)
 
-Needs a Snowflake account set up as in `docs/findings.md`, ELT-Bench's services running, and `ELT_BENCH_DIR` pointing
-at an ELT-Bench checkout with its generated `inputs/` and downloaded ground truth.
+Needs a stock ELT-Bench setup: its Snowflake setup done and `setup/destination/snowflake_credential.json` filled in,
+its services running, and `ELT_BENCH_DIR` pointing at the ELT-Bench checkout with its generated `inputs/` and
+downloaded ground truth. Nothing else is needed in Snowflake for the default mode (`isolation = shared`).
 
 ```bash
 # the task image: ELT-Bench's own Dockerfiles, unchanged
@@ -79,14 +81,25 @@ docker build -t elt-swe third_party/ELT-Bench/agents/SWE-agent/docker/elt-swe
 docker build --build-arg BASE_IMAGE=elt-swe -f third_party/ELT-Bench/agents/common/offline-deps.Dockerfile \
   -t elt-swe:restricted third_party/ELT-Bench/agents/common
 python3.11 -m venv .venv-tinker && .venv-tinker/bin/pip install -r requirements-tinker.txt
-.venv-tinker/bin/python -m pytest tests                                  # everything, about 25 minutes
+.venv-tinker/bin/python -m pytest tests                                  # everything, about 45 minutes
 .venv-tinker/bin/python scripts/run_rollout.py --task human_resources --dry-run   # the exact prompt, no sampling
 ```
 
-Each attempt gets its own Snowflake database, role and one-day token, and its own container: ELT-Bench's task image
-behind ELT-Bench's network guard, which lets it reach Snowflake (and in full mode Airbyte and the task's sources) and
-nothing else. The model loop is tinker-cookbook's tool-using environment with ELT-Bench's prompts
-(`docs/prompt_changes.md` lists the five changes).
+Each attempt gets its own Snowflake database and its own container: ELT-Bench's task image behind ELT-Bench's
+network guard, which lets it reach Snowflake (and in full mode Airbyte and the task's sources) and nothing else. The
+model loop is tinker-cookbook's tool-using environment with ELT-Bench's prompts (`docs/prompt_changes.md` lists the
+five changes).
+
+Isolation is a setting (`--isolation`, `docs/isolation.md`):
+
+- `shared` (default): exactly the logins stock ELT-Bench uses, the agent login from the task's `config.yaml` and the
+  grader login from `snowflake_credential.json`. No role, token or key pair is made. It prints a notice that attempts
+  are not isolated from each other: they share one agent login, so one attempt can reach another's database.
+- `per_attempt`: a role and a one-day token per attempt, limited to its own database. Needs a one-time ACCOUNTADMIN
+  block and a key pair for the grader. Asked for without them, it fails with a message that names the setting.
+
+Every report records the mode. The grader, the gates and the cheat-attempt log run in both. The tests named
+`test_shared_mode.py` run the default mode end to end; the Snowflake contract and sandbox tests run `per_attempt`.
 
 Two modes. Transform-only: the source tables are already loaded (a clone of a template), and the reward is the
 transformation score. Full: the attempt also configures Airbyte with Terraform and runs the syncs; the reward is
@@ -96,6 +109,24 @@ at a source the task does not list, forging Airbyte's columns, or loading a sour
 reward 0. Full mode needs Airbyte and
 ELT-Bench's source services running (`scripts/up.sh`).
 
+## Training (credentialed, costs money)
+
+```bash
+.venv-tinker/bin/python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40 --dry-run  # no cost
+.venv-tinker/bin/python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40
+```
+
+One batch is one RL step with tinker-cookbook's own loop (`tinker_cookbook.rl.train.main`, unchanged): a group of 8
+attempts at human_resources with the current weights, each graded by execution, rewards centered within the group,
+one optimizer step on Tinker. Ours are the dataset builder, a record of every batch (rewards, advantages,
+constant-reward and dropped groups, training metrics, sampler path before and after, every attempt's report),
+redaction of what the loop exports, and a spending guard before the training step. `docs/training.md` has the
+settings and what a run leaves. `--isolation per_attempt` is the default here; pass `--isolation shared` on a stock
+ELT-Bench setup.
+
+`tests/test_train_loop.py` runs the same code without Tinker (a scripted policy in place of the sampler, a stand-in
+in place of the trainer), on the local task without credentials and on human_resources with them.
+
 ## Repository layout
 
 - `elt_rlvr/`: the environment
@@ -104,5 +135,6 @@ ELT-Bench's source services running (`scripts/up.sh`).
 - `docker/attempt.Dockerfile`, `requirements-attempt.txt`: the attempt sandbox
 - `scripts/setup/`: setup for the full benchmark (Snowflake, Airbyte). `scripts/up.sh` brings the machine back after a restart.
 - `docs/design.md`: design decisions. `docs/findings.md`: what we expected, what we saw, what we changed.
+  `docs/isolation.md`: the two isolation modes and what each needs. `docs/training.md`: the training command.
 
 ELT-Bench is licensed CC BY-SA 4.0. It is cloned at setup rather than copied into this repository.

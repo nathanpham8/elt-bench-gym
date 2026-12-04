@@ -20,12 +20,12 @@ def sweep_once():
     import subprocess
 
     from elt_rlvr import snowflake_login
-    if snowflake_login.load() is None:
-        return
     age = 90
     try:
         from elt_rlvr.destinations.snowflake import SnowflakeDestination
-        dest = SnowflakeDestination()
+
+        # with our own logins: the mode that also leaves roles and tokens behind. On a stock setup: databases only.
+        dest = SnowflakeDestination(isolation="per_attempt" if snowflake_login.load() is not None else "shared")
         dest.sweep(min_age_minutes=age)
         now = datetime.datetime.now(datetime.timezone.utc)
         listed = subprocess.run(["docker", "ps", "-a", "--filter", "label=elt_attempt", "--format", "{{.ID}} {{.CreatedAt}}"],

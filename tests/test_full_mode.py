@@ -159,7 +159,8 @@ def world(tmp_path_factory):
     _ready()
     from elt_rlvr.backends import backend
     try:
-        task, dest, sandbox = backend("snowflake", "human_resources", "full", tmp_path_factory.mktemp("runs"))
+        task, dest, sandbox = backend("snowflake", "human_resources", "full", tmp_path_factory.mktemp("runs"),
+                                      isolation="per_attempt")
         from elt_rlvr.full import FullMode
         full = FullMode(task, dest)
         full.health()
@@ -449,6 +450,10 @@ def test_scripted_oracle_scores_one(world, tmp_path):
         finally:
             a.abort()
         r = a.report
+        kept = b"".join(p.read_bytes() for p in a.area.run_dir.rglob("*") if p.is_file())
+        for value in (_config(task)["Airbyte"]["config"]["password"], dest.login["SNOWFLAKE_GRADER_PAT"]):
+            assert value.encode() not in kept  # redacted by value in the transcript, main.tf, tfvars, the state file
+        assert b"<redacted:Airbyte.config.password>" in kept
         print(f"\nFULL-MODE ORACLE: turns {r.get('turns')}, peak context {r['tokens']['peak_prompt']} tokens, "
               f"prompts per turn {policy.prompts}, seconds {r['seconds']}")
         assert r["turns"] == len(turns) == 13 and r["submitted"] and r["stop_reason"] == "submit"

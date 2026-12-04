@@ -74,7 +74,7 @@ class SnowAdapter:
         if not SnowflakeDestination.gt_root().joinpath("human_resources").is_dir():
             pytest.skip("ELT-Bench ground truth not downloaded (set ELT_GT_DIR)")
         self.task = load_official_task("human_resources", expected_root=SnowflakeDestination.gt_root())
-        self.dest = SnowflakeDestination(tmp / "runs", statement_seconds=20)
+        self.dest = SnowflakeDestination(tmp / "runs", statement_seconds=20, isolation="per_attempt")
         try:
             self.dest.health(self.task)
         except DestinationDown as e:
@@ -285,7 +285,7 @@ def test_sweep_removes_what_an_earlier_run_left(sf):
     dest = sf.dest
     area = dest.create(sf.task, new_attempt_id(sf.task.name))
     from elt_rlvr.destinations.snowflake import SnowflakeDestination
-    later = SnowflakeDestination(dest.runs)  # a new run: does not know this attempt
+    later = SnowflakeDestination(dest.runs, isolation="per_attempt")  # a new run: does not know this attempt
     removed = later.sweep()
     db, _, role, token = dest.names(area)
     assert db in removed["databases"] and role in removed["roles"] and token in removed["tokens"]

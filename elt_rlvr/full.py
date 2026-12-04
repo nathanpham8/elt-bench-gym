@@ -231,8 +231,8 @@ class FullMode:
             credential = Path(tmp) / "grader.json"
             with os.fdopen(os.open(credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
                 json.dump({"account": login["SNOWFLAKE_ACCOUNT"], "user": login["SNOWFLAKE_GRADER_USER"],
-                           "password": login["SNOWFLAKE_GRADER_PAT"], "role": "SYSADMIN",
-                           "warehouse": login["SNOWFLAKE_WAREHOUSE"]}, f)
+                           "password": login["SNOWFLAKE_GRADER_PAT"], "role": self.dest.grader_role,
+                           "warehouse": login.get("SNOWFLAKE_WAREHOUSE")}, f)
             try:
                 p = subprocess.run([sys.executable, "-W", "ignore", str(script), "evaluate", "--database", area.database,
                                     "--folder", folder, "--only", self.task.name, "--credential", str(credential),

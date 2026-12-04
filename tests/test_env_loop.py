@@ -253,3 +253,15 @@ def test_group_builder_makes_envs_and_frees_unfinished_attempts(renderer, tmp_pa
     assert second.report["status"] == "invalid" and gone(second)
     import pickle
     assert pickle.loads(pickle.dumps(builder)).task_name == "wall_fasteners"
+
+
+def test_group_builder_frees_every_group_it_made_when_asked_twice(tmp_path):
+    """tinker-cookbook's retry strategies call make_envs again on the same builder. The first group must not be lost."""
+    builder = EltEnvGroupBuilder("wall_fasteners", 1, kind="local", runs=str(tmp_path))
+    asyncio.run(builder.make_envs())
+    (first,) = builder._attempts
+    asyncio.run(builder.make_envs())
+    (second,) = builder._attempts
+    assert first is not second and not first.finished and not second.finished
+    asyncio.run(builder.cleanup())
+    assert first.report["status"] == second.report["status"] == "invalid" and gone(first) and gone(second)

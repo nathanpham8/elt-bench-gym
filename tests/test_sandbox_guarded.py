@@ -70,7 +70,7 @@ def _backend(mode, runs):
     """(task, destination, sandbox) on Snowflake, or skip when ELT-Bench's inputs or ground truth are not in place."""
     from elt_rlvr.backends import backend
     try:
-        return backend("snowflake", "human_resources", mode, runs)
+        return backend("snowflake", "human_resources", mode, runs, isolation="per_attempt")
     except (TaskError, DestinationDown) as e:
         pytest.skip(f"not ready for {mode}: {e}")
 
@@ -82,7 +82,7 @@ class Live:
         from elt_rlvr.backends import backend
         from elt_rlvr.episode import _setup
         try:
-            self.task, self.dest, self.sandbox = backend("snowflake", "human_resources", mode, runs)
+            self.task, self.dest, self.sandbox = backend("snowflake", "human_resources", mode, runs, isolation="per_attempt")
             self.area, self.before = _setup(self.task, self.dest, self.sandbox)
         except (TaskError, DestinationDown) as e:
             pytest.skip(f"not ready for {mode}: {e}")
@@ -312,7 +312,8 @@ def test_scripted_policy_through_the_whole_loop_scores_one(tmp_path):
     assert attempt.start(), attempt.report
     try:
         files = _oracle_files(dest, attempt.area)
-        turns = [turn("I will look at the task files.", call("bash", command="ls -R /workspace | head -30; cat /workspace/data_model.yaml | head -20")),
+        token = dest._tokens[attempt.area.attempt_id]
+        turns = [turn("I will look at the task files.", call("bash", command="ls -R /workspace | head -30; cat /workspace/config.yaml")),
                  turn("I will write the dbt project.", *[call("write_file", path=p, content=c) for p, c in files.items()]),
                  turn("I will run it.", call("bash", command="cd /workspace/elt/project && dbt run --profiles-dir . 2>&1 | tail -15")),
                  turn("Both models are built.", call("submit"))]
@@ -327,3 +328,7 @@ def test_scripted_policy_through_the_whole_loop_scores_one(tmp_path):
     assert report["built"]["first_correct_turn"] == {"positions": 3, "locations": 3} and report["submitted"] is True
     assert report["built"]["last_table_first_correct_turn"] == 3 and report["built"]["progress_errors"] == 0
     assert report["audit"]["transcript"]["any"] == 0 and report["audit"]["queries"]["denied"] == 0
+    # nothing kept of the attempt holds a secret value: not its own token (which it printed), not the grader's
+    kept = b"".join(p.read_bytes() for p in attempt.area.run_dir.rglob("*") if p.is_file())
+    assert token.encode() not in kept and dest.login["SNOWFLAKE_GRADER_PAT"].encode() not in kept
+    assert b"<redacted:snowflake.config.password>" in kept

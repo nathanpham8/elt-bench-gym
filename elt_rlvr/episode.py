@@ -17,6 +17,7 @@ from typing import Callable
 
 import yaml
 
+from elt_rlvr import redact
 from elt_rlvr.audit import transcript_counts
 from elt_rlvr.destinations.base import Area, Destination, DestinationDown, new_attempt_id
 from elt_rlvr.grader import Grader, GradingInvalid
@@ -60,15 +61,28 @@ def _setup(task: Task, dest: Destination, sandbox, full=None) -> tuple[Area, dic
         if full is not None:  # its own Airbyte workspace and read-only source login go into its config too
             config = full.prepare(area, config)
         (ws / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+        given = redact.from_config(config)
+        redact.remember({f"{area.attempt_id}:{name}": value for name, value in given.items()})
+        SECRETS[area.attempt_id] = {**redact.known(), **given}
         sandbox.start(area, task)
     except BaseException:
-        for step in (lambda: sandbox.stop(area), lambda: full and full.cleanup(area), lambda: dest.drop(area)):
+        for step in (lambda: sandbox.stop(area), lambda: full and full.cleanup(area), lambda: dest.drop(area),
+                     lambda: scrub(area)):
             try:
                 step()
             except Exception:  # noqa: BLE001: free whatever can be freed
                 pass
         raise
     return area, before
+
+
+# attempt id -> the secret values that attempt was given, plus ours: replaced by value in everything kept afterwards
+SECRETS: dict[str, dict[str, str]] = {}
+
+
+def scrub(area: Area) -> None:
+    """Replace every known secret value in what is kept of an attempt (report, transcript, workspace, outputs)."""
+    redact.redact_tree(area.run_dir, SECRETS.pop(area.attempt_id, None) or redact.known())
 
 
 def find_project(workspace: Path) -> str | None:
@@ -107,8 +121,11 @@ class Attempt:
 
     def _invalid(self, reason: str) -> dict:
         self.report = _save({"attempt_id": self.area.attempt_id if self.area else None, "task": self.task.name,
-                             "destination": self.dest.name, "mode": self.mode, "status": "invalid",
+                             "destination": self.dest.name, "mode": self.mode, "isolation": self.dest.isolation,
+                             "status": "invalid",
                              "invalid_reason": reason}, self.settings, self.log, self.area.run_dir if self.area else None)
+        if self.area is not None:
+            scrub(self.area)
         return self.report
 
     def start(self) -> bool:
@@ -199,6 +216,7 @@ class Attempt:
             return self._invalid(f"grading: {e}")
         self.times["grade"] = time.time() - t0
 
+        report["isolation"] = dest.isolation  # how attempts were kept apart in the warehouse
         project = outcome.get("project") or find_project(self.sandbox.workspace(area))
         if self.rebuild and not gated(report, self.settings) and project and transform_score(report, self.settings) > 0:
             t0 = time.time()
@@ -231,6 +249,7 @@ class Attempt:
         if left:
             report["flags"].append(f"cleanup incomplete: {left}")
         self.report = _save(report, self.settings, self.log, area.run_dir)
+        scrub(area)  # last: nothing reads the kept files after this
         return self.report
 
     def _rebuild(self, project: Path, rel: str, first: dict) -> dict:
@@ -243,7 +262,8 @@ class Attempt:
             return {"status": "not run", "reason": "the sources were not all loaded identically"}
         from elt_rlvr.backends import backend
         try:
-            task, dest, sandbox = backend(self.dest.name, self.task.name, "transform_only", self.dest.runs)
+            task, dest, sandbox = backend(self.dest.name, self.task.name, "transform_only", self.dest.runs,
+                                          **self.dest.options())
         except Exception as e:  # noqa: BLE001
             return {"status": "not run", "reason": str(e)}
         return _rebuild(task, dest, sandbox, Grader(dest), project, rel, self.area.database, first, "transform_only")
@@ -300,6 +320,7 @@ def _rebuild(task, dest, sandbox, grader, project: Path, rel: str, old_database:
             dest.drop(area)
         except Exception:
             pass
+        scrub(area)
     key = lambda t: (t.get("status"), t.get("match"), t.get("creditable_matched"))
     diff = [m for m in first["tables"] if key(first["tables"][m]) != key(again["tables"][m])]
     return {"status": "run", "dbt_exit": code, "same": not diff and not again["gated"], "differs": diff,

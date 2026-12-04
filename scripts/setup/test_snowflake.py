@@ -1,5 +1,5 @@
 import os, snowflake.connector
-env = dict(l.strip().split("=", 1) for l in open(os.path.expanduser("~/work/elt-bench-gym/.env")) if "=" in l)
+env = dict(l.strip().split("=", 1) for l in open(os.path.join(os.path.dirname(__file__), "../../.env")) if "=" in l)
 for who in ("AGENT", "GRADER"):
     try:
         c = snowflake.connector.connect(

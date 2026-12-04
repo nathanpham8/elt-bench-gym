@@ -273,3 +273,52 @@ def test_report_carries_the_transcript_audit(tmp_path):
     r = run_attempt(TASK, dest, LocalSandbox(dest), act_for("oracle"), rebuild=False)
     assert r["audit"]["transcript"]["commands"] == 3 and r["audit"]["transcript"]["any"] == 0
     assert r["context_overflow"] is False
+
+
+def test_known_secret_values_are_redacted_whatever_the_variable_is_called(tmp_path):
+    from elt_rlvr import redact
+    config = {"snowflake": {"config": {"username": "AIRBYTE_USER", "password": "tok-ATTEMPT-0123456789"}},
+              "Airbyte": {"config": {"username": "someone@example.org", "password": "airbyte-admin-pw-42", "workspace_id": "w"}},
+              "postgres": {"config": {"user": "attempt_ab", "password": "pg-pw-abcdef123456"}},
+              "aws_s3": {"AWS_SECRET_ACCESS_KEY": "test", "AWS_ACCESS_KEY_ID": "test"},
+              "list": [{"api_key": "key-in-a-list-9999"}]}
+    secrets = redact.from_config(config)
+    assert set(secrets.values()) == {"tok-ATTEMPT-0123456789", "airbyte-admin-pw-42", "pg-pw-abcdef123456", "key-in-a-list-9999"}
+    text = 'AIRBYTE_PASS="airbyte-admin-pw-42"; X=tok-ATTEMPT-0123456789; curl -u someone@example.org:airbyte-admin-pw-42 test'
+    out = redact.redact(text, secrets)
+    assert "airbyte-admin-pw-42" not in out and "tok-ATTEMPT-0123456789" not in out
+    assert out.count("<redacted:Airbyte.config.password>") == 2 and out.endswith(" test")  # short values are left alone
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "ws/main.tf").write_text('password = "pg-pw-abcdef123456"\n')
+    (tmp_path / "transcript.json").write_text('{"content": "export WHATEVER=key-in-a-list-9999"}')
+    (tmp_path / "clean.txt").write_text("nothing here")
+    # a value known under two names is marked with the later one, the name it has in the attempt's own config
+    both = {"OUR_FILE_NAME": "airbyte-admin-pw-42", **secrets}
+    assert redact.redact("x airbyte-admin-pw-42", both) == "x <redacted:Airbyte.config.password>"
+    assert redact.redact_tree(tmp_path, secrets) == 2
+    # a value is also found as JSON and HTML spell it
+    import json
+    odd = {"PW": 'pa"ss&word<1>'}
+    assert redact.redact(json.dumps({"p": odd["PW"]}), odd) == '{"p": "<redacted:PW>"}'
+    assert redact.redact("<td>pa&quot;ss&amp;word&lt;1&gt;</td>", odd) == "<td><redacted:PW></td>"
+    # values handed to attempts are remembered for files other code writes later
+    redact.remember({"attempt1:snowflake.config.password": "attempt-token-0001"})
+    assert "attempt-token-0001" in redact.everything().values()
+    redact.SEEN.clear()
+    kept = "".join(p.read_text() for p in tmp_path.rglob("*") if p.is_file())
+    assert not any(v in kept for v in secrets.values()) and "nothing here" in kept
+    assert redact.from_env(tmp_path / "absent.env") == {k: v for k, v in redact.from_env(tmp_path / "absent.env").items()}
+    (tmp_path / ".env").write_text("TINKER_API_KEY=tml-0123456789abcdef\nOTHER=not-listed-value\n")
+    assert "tml-0123456789abcdef" in redact.from_env(tmp_path / ".env").values()
+    assert "not-listed-value" not in redact.from_env(tmp_path / ".env").values()
+
+
+def test_text_is_held_the_same_way_with_or_without_pyarrow():
+    """pandas switches to Arrow-backed strings when pyarrow is installed (the training environment). The official
+    evaluation ran without it; elt_rlvr pins the storage so the comparison is the same everywhere."""
+    import io
+
+    import elt_rlvr  # noqa: F401: sets the option
+    assert pd.get_option("mode.string_storage") == "python"
+    frame = pd.read_csv(io.StringIO("a,b\nx,1\n,2\n"), dtype=str)
+    assert frame["a"].dtype.storage == "python" and pd.Series(["x"]).dtype.storage == "python"

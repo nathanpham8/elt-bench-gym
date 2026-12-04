@@ -7,3 +7,6 @@ tinker-cookbook @ git+https://github.com/thinking-machines-lab/tinker-cookbook@a
 torch==2.15.0+cpu
 transformers==5.24.0
 pytest-asyncio>=0.23.0
+# The grader pins numpy 1.26.4 (as in the official ELT-Bench evaluation). pyarrow 26 needs numpy 2 and fails to import,
+# which breaks tinker_cookbook.rl.train (it imports datasets, which imports pyarrow). 25.0.0 runs with numpy 1.x.
+pyarrow==25.0.0

@@ -30,9 +30,7 @@ from tinker_cookbook.rl.rollouts import do_single_rollout  # noqa: E402
 
 from elt_rlvr.env import MODEL, RENDERER, InvalidAttempt, Limits, backend, build_env  # noqa: E402
 from elt_rlvr.episode import Attempt  # noqa: E402
-
-# dollars per million tokens for Qwen/Qwen3.6-35B-A3B, list prices recorded in docs/findings.md (2026-12-01)
-PRICE = {"prompt": 0.45, "cached_prompt": 0.09, "sampled": 1.335}
+from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION, PRICE  # noqa: E402
 
 
 class Counting(TokenCompleter):
@@ -69,13 +67,20 @@ async def main() -> int:
     ap.add_argument("--max-turns", type=int, default=Limits().max_turns)
     ap.add_argument("--wall-clock-minutes", type=float, default=Limits().wall_clock_seconds / 60)
     ap.add_argument("--runs", type=Path, default=REPO / "runs")
+    ap.add_argument("--isolation", default=DEFAULT_ISOLATION, choices=ISOLATION,
+                    help="Snowflake only. shared: ELT-Bench's stock logins, attempts not isolated from each other. "
+                         "per_attempt: a role and a token per attempt (docs/isolation.md)")
+    ap.add_argument("--agent-password-key", default=None,
+                    help="shared only: name of a value in the environment or .env to use in place of the password in "
+                         "the task's config.yaml (for accounts that refuse password logins)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     limits = Limits(max_turns=args.max_turns, wall_clock_seconds=args.wall_clock_minutes * 60)
     tokenizer = tokenizer_utils.get_tokenizer(MODEL)
     renderer = get_renderer(RENDERER, tokenizer)
-    task, dest, sandbox = backend(args.backend, args.task, args.mode, args.runs)
+    task, dest, sandbox = backend(args.backend, args.task, args.mode, args.runs, isolation=args.isolation,
+                                  agent_password_key=args.agent_password_key)
     attempt = Attempt(task, dest, sandbox, mode=args.mode, log=None if args.dry_run else args.runs / "run_log.jsonl")
     if not attempt.start():
         print("INVALID before the first turn:", attempt.report["invalid_reason"])

@@ -1,0 +1,103 @@
+"""RL training on one ELT-Bench task with tinker-cookbook's training loop (requirement 3).
+
+    python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40 --dry-run   # no Tinker call, no cost
+    python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40             # costs money
+
+Each batch: one group of 8 attempts at the task with the current weights, each graded by execution; rewards centered
+within the group; one optimizer step on Tinker; new weights for the next batch. The loop is tinker-cookbook's
+rl.train.main, unchanged (elt_rlvr/train.py says what is ours).
+
+Decided settings (elt_rlvr.train.Run): human_resources, transform-only, isolation per_attempt, Qwen/Qwen3.6-35B-A3B
+with thinking off, group size 8, one group per batch, loss importance_sampling, LoRA rank 32, learning rate 1e-5,
+the cookbook's Adam, fail-fast on rollout errors. The turn cap and the number of batches are arguments.
+
+The run folder gets: run.json (settings and outcome), batch_NNNNNN/batch.json (rewards, advantages, constant-reward
+and dropped groups, training metrics, sampler path before and after, every attempt's report), each attempt's own
+folder beside it, and cookbook/ (the loop's metrics, checkpoints list, log and rollout exports). Known secret values
+are replaced by value in all of it.
+
+Needs requirements-tinker.txt, TINKER_API_KEY in .env, and what the backend needs (docs/isolation.md).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+from elt_rlvr import train  # noqa: E402
+from elt_rlvr.settings import ISOLATION  # noqa: E402
+
+
+def load_env_file() -> None:
+    path = REPO / ".env"
+    for line in path.read_text().splitlines() if path.is_file() else []:
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.strip().split("=", 1)
+            os.environ.setdefault(k, v.strip().strip('"').strip("'"))
+
+
+def main() -> int:
+    d = train.Run(out="")
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", type=Path, required=True, help="run folder, outside git (it keeps transcripts)")
+    ap.add_argument("--batches", type=int, default=d.batches, help="training steps; each samples its own group(s)")
+    ap.add_argument("--max-turns", type=int, default=d.max_turns, help="turn cap per attempt")
+    ap.add_argument("--wall-clock-minutes", type=float, default=d.wall_clock_minutes, help="time cap per attempt")
+    ap.add_argument("--task", default=d.task)
+    ap.add_argument("--kind", default=d.kind, choices=["snowflake", "local"])
+    ap.add_argument("--isolation", default=d.isolation, choices=ISOLATION,
+                    help="Snowflake only. per_attempt (default here): a role and a token per attempt. shared: "
+                         "ELT-Bench's stock logins; attempts in a group can reach each other (docs/isolation.md)")
+    ap.add_argument("--agent-password-key", default=None, help="shared only: see docs/isolation.md")
+    ap.add_argument("--group-size", type=int, default=d.group_size)
+    ap.add_argument("--groups-per-batch", type=int, default=d.groups_per_batch)
+    ap.add_argument("--learning-rate", type=float, default=d.learning_rate)
+    ap.add_argument("--remove-constant-reward-groups", action="store_true",
+                    help="the cookbook's option; with one group per batch it changes nothing (it keeps one group)")
+    ap.add_argument("--max-training-dollars", type=float, default=d.max_training_dollars,
+                    help="stop before the training step if one group's training examples would cost more than this "
+                         "at list price (0: no limit)")
+    ap.add_argument("--print-rollouts", action="store_true", help="let the loop log the full text of sampled attempts")
+    ap.add_argument("--resume", action="store_true", help="continue a run that already has checkpoints in --out")
+    ap.add_argument("--dry-run", action="store_true", help="build the settings and print them; no Tinker call")
+    args = ap.parse_args()
+
+    run = train.Run(
+        out=str(args.out.expanduser().resolve()), task=args.task, kind=args.kind, isolation=args.isolation,
+        agent_password_key=args.agent_password_key, group_size=args.group_size, groups_per_batch=args.groups_per_batch,
+        batches=args.batches, max_turns=args.max_turns, wall_clock_minutes=args.wall_clock_minutes,
+        learning_rate=args.learning_rate, remove_constant_reward_groups=args.remove_constant_reward_groups,
+        max_training_dollars=args.max_training_dollars or None,
+        print_rollouts=args.print_rollouts)
+    train.check_out(Path(run.out), args.resume)
+    config = train.config(run)
+    if args.dry_run:
+        dataset, _ = asyncio.run(config.dataset_builder())
+        print(json.dumps({**asdict(run), "model": config.model_name, "renderer": config.renderer_name,
+                          "loss_fn": config.loss_fn, "lora_rank": config.lora_rank, "learning_rate": config.learning_rate,
+                          "max_tokens_per_turn": config.max_tokens, "temperature": config.temperature,
+                          "rollout_strategy": type(config.effective_rollout_strategy()).__name__,
+                          "batches_in_dataset": len(dataset), "attempts_in_all": len(dataset) * run.group_size * run.groups_per_batch,
+                          "cookbook_log_path": config.log_path}, indent=1))
+        print("dry run: nothing sampled, nothing trained, nothing written")
+        return 0
+    load_env_file()
+    try:
+        records = asyncio.run(train.train(run, resume=args.resume))
+    finally:
+        if (Path(run.out) / train.RUN).is_file():
+            print(train.describe(train.finish(run.out)))
+            print(f"run folder: {run.out}")
+    return 0 if records and all(r["status"] == "trained" for r in records) else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
