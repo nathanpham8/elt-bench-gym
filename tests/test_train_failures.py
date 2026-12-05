@@ -185,7 +185,7 @@ def test_an_attempt_that_breaks_its_own_files_keeps_its_reward(tinker_stand_in, 
     assert first["status"] == "trained" and first["rewards"] == [[1.0, 0.0]] and first["invalid_attempts"] == [0]
     report = first["groups"][0]["attempts"][0]["report"]
     assert (report["status"], report["reward"], report["stop_reason"]) == ("graded", 1.0, "submit")
-    assert report["rebuild"]["status"] == "error" and "PermissionError" in report["rebuild"]["error"]
+    assert report["rebuild"]["status"] == "project_error" and "PermissionError" in report["rebuild"]["detail"]
     assert "same" not in report["rebuild"]
     assert second["status"] == "trained" and len(state.training.adam) == 2  # and the run went on
     assert not list(out.glob("batch_*/*/area"))

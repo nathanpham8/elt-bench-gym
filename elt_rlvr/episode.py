@@ -292,29 +292,34 @@ class Attempt:
 
     def _rebuild_check(self, outcome: dict, first: dict) -> dict | None:
         """The rebuild check of a graded attempt, as a result that is only logged: None if the attempt left no dbt
-        project, else status "run" (with same / differs), "not run" (skipped on purpose) or "error". Never raises:
+        project, else one of the four outcomes (REBUILD_OUTCOMES) or "not run" (skipped on purpose). Never raises:
         the project is the attempt's own files, and nothing in them may change or lose its reward."""
         try:
             workspace = self.sandbox.workspace(self.area)
             project = outcome.get("project") or find_project(workspace)
             if not project:
                 return None
-            return self._rebuild(workspace, project, first)
+            return self._rebuild(workspace, project, first, outcome.get("commands") or [])
         except Exception as e:  # noqa: BLE001
-            return _rebuild_error(e)
+            return _ours(e)
 
-    def _rebuild(self, workspace: Path, rel: str, first: dict) -> dict:
+    def _rebuild(self, workspace: Path, rel: str, first: dict, commands: list[str]) -> dict:
         """In full mode the check runs on a transform-only area (a clone of the template), and only when every source
         table was loaded identically: otherwise a different result would say nothing about the project."""
+        try:  # the attempt's own login values: where its commands used them, the rerun needs the new area's
+            old = next(iter(self.dest.dbt_profile(self.area, self.sandbox.inside).values()))["outputs"]["dev"]
+        except Exception:  # noqa: BLE001
+            old = None
         if self.mode != "full":
             return _rebuild(self.task, self.dest, self.sandbox, self.grader, workspace, rel, self.area.database, first,
-                            self.mode)
+                            self.mode, commands=commands, old=old)
         if first.get("load") != 1:
             return {"status": "not run", "reason": "the sources were not all loaded identically"}
         from elt_rlvr.backends import backend
         task, dest, sandbox = backend(self.dest.name, self.task.name, "transform_only", self.dest.runs,
                                       **self.dest.options())
-        return _rebuild(task, dest, sandbox, Grader(dest), workspace, rel, self.area.database, first, "transform_only")
+        return _rebuild(task, dest, sandbox, Grader(dest), workspace, rel, self.area.database, first, "transform_only",
+                        commands=commands, old=old)
 
 
 def run_attempt(task: Task, dest: Destination, sandbox, act: Act, *, mode: str = "transform_only",
@@ -330,17 +335,106 @@ def run_attempt(task: Task, dest: Destination, sandbox, act: Act, *, mode: str =
     return attempt.finish(outcome)
 
 
+# The rebuild check's four outcomes. "not run" (full mode, sources not all loaded) is a skip, not an outcome.
+SAME = "same"  # the project ran again on a fresh copy and every table grades as it did
+DIFFERS = "differs"  # dbt ran through, and a table grades differently: the tables were not (only) made by this project
+PROJECT_ERROR = "project_error"  # the project cannot be copied, or dbt fails on the fresh copy and the result differs
+OUR_FAILURE = "failed_on_our_side"  # the check itself failed: it says nothing about the project
+REBUILD_OUTCOMES = (SAME, OUR_FAILURE, PROJECT_ERROR, DIFFERS)
+
+
 class RebuildRefused(Exception):
-    """The project cannot be copied safely or in full. Becomes the rebuild check's result "error"."""
+    """The attempt's project cannot be copied safely or in full. Outcome: project_error."""
 
 
-def _rebuild_error(e: Exception) -> dict:
-    text = str(e) if isinstance(e, RebuildRefused) else f"{type(e).__name__}: {e}"
-    return {"status": "error", "error": text[:500]}
+class OutOfTime(Exception):
+    """The check's own time limit ran out. Outcome: failed_on_our_side (a slow rerun says nothing about the project)."""
 
 
-def _raise(e: OSError):
-    raise e
+def _ours(e: Exception, **more) -> dict:
+    return {"status": OUR_FAILURE, "detail": f"{type(e).__name__}: {e}"[:500], **more}
+
+
+def _unreadable(e: OSError):
+    raise RebuildRefused(f"a file or folder of the project cannot be read: {type(e).__name__}: {e.strerror or e}")
+
+
+_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s;&|)]*)"""
+_EXPORT = re.compile(rf"""(?:^|[\s;&|(])export\s+((?:[A-Za-z_][A-Za-z0-9_]*={_VALUE}[ \t]*)+)""")
+_BEFORE_DBT = re.compile(rf"""(?:^|[\s;&|(])((?:[A-Za-z_][A-Za-z0-9_]*={_VALUE}[ \t]+)+)dbt\b""")
+_ASSIGNMENT = re.compile(rf"""([A-Za-z_][A-Za-z0-9_]*)=({_VALUE})""")
+_REFERENCE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
+_ENV_VAR = re.compile(r"""env_var\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]""")
+
+
+def exported(commands) -> dict[str, str]:
+    """The environment variables an attempt set for its dbt runs, read from what it ran and wrote, in order (the
+    last value wins): `export NAME=value` and `NAME=value dbt ...`. Each command of an attempt runs in a new shell,
+    so a variable exists only where the attempt typed it; a rerun of its project needs the same ones. A value may
+    refer to an earlier one ($NAME); single-quoted values are taken as they are."""
+    env: dict[str, str] = {}
+    for command in commands:
+        found = sorted([*_EXPORT.finditer(command), *_BEFORE_DBT.finditer(command)], key=lambda m: m.start())
+        for match in found:
+            for name, value in _ASSIGNMENT.findall(match.group(1)):
+                quote = value[:1] if value[:1] in "\"'" and value[-1:] == value[:1] and len(value) > 1 else ""
+                value = value[1:-1] if quote else value
+                if quote != "'":
+                    value = _REFERENCE.sub(lambda r: env.get(r.group(1), r.group(0)), value)
+                env[name] = value
+    return env
+
+
+def env_names(project: Path) -> set[str]:
+    """Names the project reads with env_var(), outside profiles.yml (the check writes its own)."""
+    names: set[str] = set()
+    for f in Path(project).rglob("*"):
+        if (f.suffix in (".sql", ".yml", ".yaml") and f.name != "profiles.yml" and not f.is_symlink() and f.is_file()
+                and f.stat().st_size < 1_000_000):
+            names.update(_ENV_VAR.findall(f.read_text(errors="replace")))
+    return names
+
+
+def has_installed_packages(project: Path) -> bool:
+    """Did the attempt install dbt packages into this project? A packages file that lists something, and a
+    dbt_packages folder that holds something. The folder is not copied (packages are often links); the check
+    installs them again with `dbt deps`, in the same image and behind the same network rules."""
+    project, listed = Path(project), False
+    for name in ("packages.yml", "dependencies.yml"):
+        f = project / name
+        try:
+            if not f.is_symlink() and f.is_file() and f.stat().st_size < 1_000_000:
+                listed = listed or bool((yaml.safe_load(f.read_text(errors="replace")) or {}).get("packages"))
+        except Exception:  # noqa: BLE001: an unreadable or broken packages file is the attempt's; dbt will say so
+            pass
+    folder = project / "dbt_packages"
+    try:
+        return listed and not folder.is_symlink() and folder.is_dir() and any(os.scandir(folder))
+    except OSError:
+        return False
+
+
+def _swaps(old: dict | None, new: dict, old_database: str, new_database: str) -> list[tuple[str, str]]:
+    """(old value, new value) for everything that names the attempt's own area or login: longest first, so a role
+    named after the database is replaced as a whole."""
+    pairs = {old_database: new_database} if old_database and old_database != new_database else {}
+    for key, value in (old or {}).items():
+        if isinstance(value, str) and len(value) >= 4 and isinstance(new.get(key), str) and new[key] != value:
+            pairs[value] = new[key]
+    return sorted(pairs.items(), key=lambda pair: -len(pair[0]))
+
+
+def _translate(value: str, pairs: list[tuple[str, str]]) -> str:
+    for old, new in pairs:
+        value = re.sub(re.escape(old), lambda _m, new=new: new, value, flags=re.I)
+    return value
+
+
+def _tail(text: str, hide: list[str]) -> str:
+    """The end of dbt's output for the report, without the rerun's own login values."""
+    for value in hide:
+        text = text.replace(value, "<redacted>")
+    return " ".join(text.split())[-400:]
 
 
 def copy_project(workspace: Path, rel: str, into: Path, max_bytes: int = REBUILD_MAX_BYTES) -> dict:
@@ -351,7 +445,8 @@ def copy_project(workspace: Path, rel: str, into: Path, max_bytes: int = REBUILD
     folder or a folder on the way to it is a link the copy is refused; a link inside the project is counted and left
     out, and so are pipes, sockets and devices. The copy must land inside `into`, and every file is created new, so
     nothing that exists is written through. A file or folder that cannot be read, or a project above `max_bytes`,
-    refuses the copy: a rebuild of half a project would say nothing."""
+    refuses the copy (RebuildRefused): a rebuild of half a project would say nothing. An error while writing our
+    own copy is not a refusal: it is ours."""
     workspace, inside = Path(workspace), Path(into).resolve()
     project, target = workspace / rel, Path(into) / rel
     place = target.resolve()
@@ -365,7 +460,7 @@ def copy_project(workspace: Path, rel: str, into: Path, max_bytes: int = REBUILD
     if not stat.S_ISDIR(os.lstat(project).st_mode):
         raise RebuildRefused("the project path is not a folder")
     counts = {"files": 0, "bytes": 0, "links_skipped": 0, "special_files_skipped": 0}
-    for folder, folders, files in os.walk(project, followlinks=False, onerror=_raise):
+    for folder, folders, files in os.walk(project, followlinks=False, onerror=_unreadable):
         here = Path(folder)
         out = target / here.relative_to(project)
         out.mkdir(parents=True, exist_ok=True)
@@ -381,14 +476,20 @@ def copy_project(workspace: Path, rel: str, into: Path, max_bytes: int = REBUILD
         for name in files:
             if any(fnmatch.fnmatch(name, pattern) for pattern in REBUILD_SKIP_FILES):
                 continue
-            mode = os.lstat(here / name).st_mode
+            try:
+                mode = os.lstat(here / name).st_mode
+            except OSError as e:
+                _unreadable(e)
             if stat.S_ISLNK(mode):
                 counts["links_skipped"] += 1
                 continue
             if not stat.S_ISREG(mode):
                 counts["special_files_skipped"] += 1
                 continue
-            source = os.open(here / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                source = os.open(here / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError as e:  # the attempt's file: unreadable, or swapped for a link since the lstat
+                _unreadable(e)
             try:
                 if not stat.S_ISREG(os.fstat(source).st_mode):
                     counts["special_files_skipped"] += 1
@@ -417,23 +518,54 @@ def _write_new(path: Path, text: str) -> None:
 
 
 def _rebuild(task, dest, sandbox, grader, attempt_workspace: Path, rel: str, old_database: str, first: dict, mode: str,
-             seconds: float | None = None) -> dict:
+             seconds: float | None = None, commands=(), old: dict | None = None) -> dict:
     """Rerun the submitted dbt project on a fresh copy and compare. Log only. Separates a working pipeline from a
-    warehouse that merely holds the right tables.
+    warehouse that merely holds the right tables. The result's `status` is one of four outcomes:
 
-    The copy (copy_project) lives in a new area's own workspace and holds regular files only. It gets a profiles.yml
-    for the new area under the project's own profile name, and the old area's database name is replaced by the new
-    one in the project's files, since ELT-Bench tells attempts to write it into their SQL. The dbt run is given what
-    is left of `seconds`. Any error, whoever caused it, becomes the result "error": this check never raises."""
+    - same: every table grades as it did for the attempt (whatever dbt's exit code);
+    - differs: dbt ran through (exit 0) and a table grades differently;
+    - project_error: the project cannot be copied safely or in full, or dbt fails on the fresh copy and the result
+      differs;
+    - failed_on_our_side: the check could not be carried out (new area, our own files, `dbt deps`, the time limit,
+      grading, anything unforeseen). It says nothing about the project.
+
+    The copy (copy_project) lives in a new area's own workspace and holds regular files only. To run there as it
+    ran for the attempt, the project gets: a profiles.yml for the new area under its own profile name; the new
+    area's names in place of the old one's in its files (ELT-Bench tells attempts to write the database name into
+    their SQL); the environment variables the attempt set in its own commands and the project reads with env_var(),
+    again with the new area's names and login (`commands`, `old`: the attempt's commands and its own profile
+    values); and its dbt packages, installed again with `dbt deps` if the attempt had installed any. The dbt runs
+    are given what is left of `seconds`. This check never raises."""
     started, seconds = time.time(), REBUILD_SECONDS if seconds is None else seconds
     try:
         area, before = _twice(lambda: _setup(task, dest, sandbox))
     except Exception as e:  # noqa: BLE001
-        return _rebuild_error(e)
+        return _ours(e)
+    more: dict = {"attempt_id": area.attempt_id}
+
+    def left() -> float:
+        remaining = seconds - (time.time() - started)
+        if remaining < 1:
+            raise OutOfTime(f"the time limit of {seconds:.0f} seconds ran out before dbt could start")
+        return remaining
+
+    def dbt(*argv: str) -> tuple[int, str]:
+        limit, ran = left(), time.time()
+        code, out = sandbox.run(area, ["dbt", *argv, "--profiles-dir", "."], cwd=rel, timeout=limit,
+                                **({"env": env} if env else {}))
+        if code == 124 or time.time() - ran >= limit:
+            raise OutOfTime(f"dbt {argv[0]} did not finish within the time limit ({seconds:.0f} seconds for the check)")
+        return code, out
+
     try:
         workspace = sandbox.workspace(area)
         target = workspace / rel
         copied = copy_project(attempt_workspace, rel, workspace)
+        if copied["links_skipped"] or copied["special_files_skipped"]:
+            more["not_copied"] = {k: copied[k] for k in ("links_skipped", "special_files_skipped")}
+        ours = dest.dbt_profile(area, sandbox.inside)
+        new = next(iter(ours.values()))["outputs"]["dev"]
+        pairs = _swaps(old, new, old_database, area.database)
         swap = re.compile(re.escape(old_database), re.I)
         for f in target.rglob("*"):
             if f.is_file() and not f.is_symlink() and f.suffix in (".sql", ".yml", ".yaml") and f.stat().st_size < 1_000_000:
@@ -444,27 +576,33 @@ def _rebuild(task, dest, sandbox, grader, attempt_workspace: Path, rel: str, old
             profile = yaml.safe_load((target / "dbt_project.yml").read_text()).get("profile") or "elt"
         except Exception:  # noqa: BLE001: an unreadable project file is the attempt's doing; dbt will say so
             profile = "elt"
-        ours = dest.dbt_profile(area, sandbox.inside)
         _write_new(target / "profiles.yml", json.dumps({profile: next(iter(ours.values()))}))
-        left = seconds - (time.time() - started)
-        if left < 1:
-            raise RebuildRefused(f"the time limit of {seconds:.0f} seconds ran out before dbt could start")
-        ran = time.time()
-        code, _ = sandbox.run(area, ["dbt", "run", "--profiles-dir", "."], cwd=rel, timeout=left)
-        if code == 124 or time.time() - ran >= left:
-            raise RebuildRefused(f"dbt run did not finish within the time limit ({seconds:.0f} seconds for the check)")
+        wanted = env_names(target)
+        env = {name: _translate(value, pairs) for name, value in exported(commands).items() if name in wanted}
+        if wanted:
+            more["env"] = {"given": sorted(env), "not_found_in_the_attempts_commands": sorted(wanted - set(env))}
+        hide = [new[k] for k in ("password", "token") if isinstance(new.get(k), str) and len(new[k]) >= 8]
+        if has_installed_packages(Path(attempt_workspace) / rel):
+            code, out = dbt("deps")
+            more["deps_exit"] = code
+            if code:  # the attempt had them installed, so not being able to install them here is ours
+                return {"status": OUR_FAILURE, "detail": "dbt deps failed in the rerun: " + _tail(out, hide), **more}
+        code, out = dbt("run")
         sandbox.stop(area)
         dest.seal(area)
         again = _twice(lambda: grader.grade(task, area, before, mode=mode))
         key = lambda t: (t.get("status"), t.get("match"), t.get("creditable_matched"))
         diff = [m for m in first["tables"] if key(first["tables"][m]) != key(again["tables"][m])]
-        result = {"status": "run", "dbt_exit": code, "same": not diff and not again["gated"], "differs": diff,
-                  "attempt_id": again["attempt_id"]}
-        if copied["links_skipped"] or copied["special_files_skipped"]:
-            result["not_copied"] = {k: copied[k] for k in ("links_skipped", "special_files_skipped")}
+        same = not diff and not again["gated"]
+        result = {"status": SAME if same else DIFFERS if code == 0 else PROJECT_ERROR, "same": same, "dbt_exit": code,
+                  "differs": diff, **more}
+        if not same and code:
+            result["detail"] = "dbt run failed on the fresh copy: " + _tail(out, hide)
         return result
+    except RebuildRefused as e:
+        return {"status": PROJECT_ERROR, "detail": str(e)[:500], **more}
     except Exception as e:  # noqa: BLE001
-        return {**_rebuild_error(e), "attempt_id": area.attempt_id}
+        return _ours(e, **more)
     finally:
         for step in (lambda: sandbox.stop(area), lambda: dest.drop(area), lambda: scrub(area)):
             try:

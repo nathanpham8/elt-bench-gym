@@ -201,3 +201,30 @@ def test_compare_credit_reports_ties_the_cell_rule_makes_and_groups_real_attempt
     (tmp_path / "batch/group_0.json").write_text("{}")
     assert cc.group_of(tmp_path / "batch/x") == cc.group_of(tmp_path / "batch/y") == str(tmp_path / "batch")
     assert cc.group_of(tmp_path / "loose/z") == str(tmp_path / "loose/z")
+
+
+def test_rebuild_saved_reads_the_attempts_commands_and_counts_outcomes_by_task_and_turn_cap():
+    script = load("rebuild_saved")
+    transcript = [
+        {"role": "system", "content": "..."},
+        {"role": "assistant", "tool_calls": [
+            {"function": {"name": "bash", "arguments": json.dumps({"command": "export DB=X PW=<redacted:snowflake.config.password> && dbt run"})}},
+            {"function": {"name": "write_file", "arguments": json.dumps({"path": "elt/a.sql", "content": "select 1"})}},
+            {"function": {"name": "submit", "arguments": "{}"}},
+            {"function": {"name": "bash", "arguments": "not json"}}]},
+        {"role": "tool", "content": "ok"}]
+    # in order, in the form the attempt loop keeps them; the attempt's own password stays a marker
+    assert script.commands_of(transcript) == ["export DB=X PW=<redacted> && dbt run", "write_file elt/a.sql\nselect 1"]
+
+    def result(task, cap, status, credit=True):
+        return {"task": task, "mode": "transform_only", "turn_cap": cap, "earned_credit": credit, "now": {"status": status}}
+
+    results = [result("a", 40, "same"), result("a", 40, "differs"), result("a", 80, "same"),
+               result("b", None, "project_error"), result("b", None, "failed_on_our_side"), result("b", None, "not run")]
+    lines = script.table(results).splitlines()
+    assert lines[0] == "| task | mode | turn cap | attempts | same | failed_on_our_side | project_error | differs | not run |"
+    assert lines[2:] == ["| a | transform_only | 40 | 2 | 1 | 0 | 0 | 1 | 0 |",
+                         "| a | transform_only | 80 | 1 | 1 | 0 | 0 | 0 | 0 |",
+                         "| b | transform_only | not recorded | 3 | 0 | 1 | 1 | 0 | 1 |",
+                         "| all | | | 6 | 2 | 1 | 1 | 1 | 1 |"]
+    assert script.kind_of("wall_fasteners") == "local_container" and script.kind_of("human_resources") == "snowflake"

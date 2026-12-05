@@ -47,7 +47,10 @@ The loop is not patched. The record is taken where the loop already calls our co
 | Adam | beta1 0.9, beta2 0.95, eps 1e-8 | fixed inside the cookbook's train step |
 | Temperature, tokens per turn | 1.0, 4096 | cookbook default; our turn limit |
 | Rollout errors | `KeepValid` (ours), given to the loop as `rollout_error_tolerance` | below |
-| `save_every` | 1 (cookbook default 20) | ours: every batch leaves a sampler path |
+| `save_every` | 1 (cookbook default 20); `--save-every N` | ours: every batch leaves a sampler path. With N above 1: a kept checkpoint every N batches and the state alone after every other trained batch |
+| Reward rule | column rule; `--cell-credit` for the cell rule | `elt_rlvr/settings.py`; every report holds both |
+| Constant groups | trained on (cookbook default); `--skip-constant-groups` leaves them out | below |
+| Early stop | off; `--stop-after-solved-batches N` | below |
 | Turn cap, number of batches | `--max-turns`, `--batches` | arguments |
 
 ### When something fails
@@ -61,7 +64,8 @@ strategy, `KeepValid` (`elt_rlvr/train.py`), through its setting `rollout_error_
   loop trains on. What it sampled before it failed still counts as cost.
 - An error caused by the attempt's own reply or files never makes it invalid. An exception while a turn is carried
   out ends the attempt, graded on the state it reached (stop reason `error`, a flag in the report). An error in
-  the rebuild check is the logged result `error`. In both cases the reward for the state reached stands.
+  the rebuild check is a logged result (`project_error` when the attempt's project causes it, `failed_on_our_side`
+  otherwise). In both cases the reward for the state reached stands.
 - A group trains if at least half of its attempts are valid (4 of 8; `--min-valid-attempts`). Advantages are
   centered over the valid attempts only. With fewer, the batch is **skipped**: nothing is trained, no weights are
   saved, the loop goes on. Three skipped batches in a row stop the run.
@@ -76,6 +80,27 @@ saved state and starts at the batch after it. Batch folders from that batch on (
 trained into saved weights) are moved to `not_resumed/`; their cost still counts toward the cap. Tested with the
 stand-in: a run stopped after its second batch, cleanly and by a kill, samples its third batch from the state saved
 after the second (`tests/test_train_failures.py`). Not run against Tinker.
+
+With `--save-every N` above 1 the loop keeps a full checkpoint (state and sampler weights) after every N trained
+batches. After every other trained batch it saves the state alone (the cookbook's rolling checkpoint: each replaces
+the one before; we keep it 7 days, the cookbook's default is 2 hours), so a resume still starts from the last
+trained batch. The batch record then names the state the batch sampled from (`state_path_before`); a sampler path
+is on record only where the save was a kept checkpoint. A clean stop waits for the last state to be saved.
+
+`--skip-constant-groups`: a group whose valid attempts all got the same reward has only zero advantages, so
+training on it changes no weight and still costs a training pass. With the setting the group is recorded, marked
+`not_trained` and left out (status `constant reward, not trained`); the batch costs its sampling only. It is not a
+skipped batch and does not count toward the three that stop a run. Nothing is saved after such a batch (the
+weights did not change), so a resume samples it again. The cookbook's own option cannot do this with one group per
+batch: it always keeps one group.
+
+`--stop-after-solved-batches N`: the run ends cleanly (exit code 3) before a batch when in each of the last N
+batches every valid attempt got reward 1. A batch skipped for too few valid attempts is not solved. The count is
+over the batch folders of the run; batches set aside by a resume do not count.
+
+`--stand-in` replaces Tinker with written replies and a training client that changes nothing
+(`elt_rlvr/stand_in.py`), for wall_fasteners. Everything else is the real loop. It checks a launch command, not a
+model. `tests/test_train_launch.py` covers these settings.
 
 ## What a run leaves
 

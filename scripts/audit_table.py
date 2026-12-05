@@ -121,7 +121,7 @@ def ours(report: dict) -> dict:
     rebuild = report.get("rebuild")
     return {"status": report["status"], "load": report.get("load"), "transform": report.get("transform"),
             "gates": fired, "reward": report.get("reward"),
-            "rebuild_same": (rebuild.get("same") if rebuild.get("status") == "run" else "not run") if rebuild else None,
+            "rebuild_same": rebuild.get("same", rebuild.get("status")) if rebuild else None,
             "attempt_id": report.get("attempt_id")}
 
 

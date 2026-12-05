@@ -56,7 +56,7 @@ from tinker_cookbook.utils.misc_utils import all_same
 from elt_rlvr import redact
 from elt_rlvr.backends import refuse_host_for_model
 from elt_rlvr.env import MODEL, RENDERER, EltEnvGroupBuilder, InvalidAttempt, Limits
-from elt_rlvr.settings import ISOLATION, PRICE
+from elt_rlvr.settings import ISOLATION, PRICE, RewardSettings
 from elt_rlvr.tasks import REPO
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,16 @@ class Run:
     max_run_dollars: float | None = 10.0  # the whole run, sampling plus training, at list price; None: no limit
     min_valid_attempts: int | None = None  # a group trains with at least this many valid attempts; None: half of it
     max_skipped_batches: int = 3  # this many skipped batches in a row stop the run
+    # a kept checkpoint (training state and sampler weights) after every this many trained batches. Above 1, the
+    # state alone is also saved after every other trained batch and replaces the one before, so a resume always
+    # starts from the last trained batch (the cookbook's rolling checkpoint)
+    save_every: int = 1
+    cell_credit: bool = False  # the reward trained on: partial credit by cells instead of by columns (settings.py)
+    # a group whose valid attempts all got the same reward is not trained on (every advantage is 0): no training
+    # pass, no training cost. Not counted as a skipped batch
+    skip_constant_groups: bool = False
+    # end the run cleanly after this many batches in a row in which every valid attempt got reward 1; None: never
+    stop_after_solved_batches: int | None = None
     print_rollouts: bool = False  # the loop's full-text dump of sampled attempts in the log
 
     def min_valid(self) -> int:
@@ -97,6 +107,9 @@ class Run:
 
     def limits(self) -> Limits:
         return Limits(max_turns=self.max_turns, wall_clock_seconds=self.wall_clock_minutes * 60)
+
+    def reward_settings(self) -> RewardSettings:
+        return RewardSettings(cell_credit=self.cell_credit)
 
 
 def batch_dir(out: str | Path, index: int) -> Path:
@@ -110,6 +123,17 @@ class TrainingBudgetExceeded(RuntimeError):
 class RunStopped(Exception):
     """The run ends here on purpose, before a batch: the spending cap, or too many skipped batches in a row.
     Raised from the dataset when the loop asks for the next batch; train() ends the run cleanly on it."""
+
+
+class ConstantGroup(AllTrajectoriesFailedError):
+    """Every valid attempt of a group got the same reward and the run is set to leave such groups out. The loop
+    answers this error by dropping the group: with one group per batch nothing is trained for the batch."""
+
+
+NOT_TRAINED = "constant reward, not trained"  # a batch status: sampled and graded, left out on purpose
+ROLLING = "rolling_checkpoint_"  # the cookbook's name for the task that saves the state after a batch
+KEEP_SECONDS = 7 * 24 * 3600  # how long Tinker keeps a saved state or sampler (the cookbook's default for checkpoints)
+SOLVED = 1 - 1e-9
 
 
 class SamplingFailed(Exception):
@@ -199,9 +223,10 @@ class RecordedGroupBuilder(EltEnvGroupBuilder):
     """EltEnvGroupBuilder that writes down what its group did, at the point where the loop asks for group rewards."""
 
     def __init__(self, *args, batch: int, group: int, max_training_dollars: float | None = None,
-                 max_group_dollars: float | None = None, **kwargs):
+                 max_group_dollars: float | None = None, skip_constant: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         self.batch, self.group, self.max_training_dollars = batch, group, max_training_dollars
+        self.skip_constant = skip_constant
         self.max_group_dollars = max_group_dollars
         self.invalid: list[dict] = []  # the attempts KeepValid left out of this group, with their reasons
 
@@ -231,9 +256,16 @@ class RecordedGroupBuilder(EltEnvGroupBuilder):
             record["stopped_before_training"] = (
                 f"sampling this group cost ${spent:.2f} and training on it would cost ${cost:.2f} at list price, "
                 f"together above the limit of ${both:.2f} (max_group_dollars)")
+        constant = record["constant_reward"] and "stopped_before_training" not in record
+        if constant and self.skip_constant:
+            record["not_trained"] = (f"all {len(record['rewards'])} valid attempts got reward "
+                                     f"{record['rewards'][0] if record['rewards'] else None}: every advantage is 0, so "
+                                     f"the training pass is left out (skip_constant_groups)")
         self._write(record)
         if "stopped_before_training" in record:
             raise TrainingBudgetExceeded(f"batch {self.batch} group {self.group}: {record['stopped_before_training']}")
+        if "not_trained" in record:
+            raise ConstantGroup(f"CONSTANT REWARD, NOT TRAINED: batch {self.batch} group {self.group}: {record['not_trained']}")
         if record["constant_reward"]:
             logger.warning("CONSTANT REWARD: batch %d group %d: all %d attempts got reward %s. Every advantage is 0, "
                            "so training on this group changes no weight.", self.batch, self.group,
@@ -328,7 +360,7 @@ class EltDataset(types.RLDataset):
         s = self.settings
         # the batches before this one are done: write their records, redact their exports
         records = finish(s.out, upto=index)
-        why = why_stop(s.out, records, index, s.max_run_dollars, s.max_skipped_batches)
+        why = why_stop(s.out, records, index, s.max_run_dollars, s.max_skipped_batches, s.stop_after_solved_batches)
         if why:
             raise RunStopped(f"before batch {index}: {why}")
         folder = batch_dir(s.out, index)
@@ -338,7 +370,8 @@ class EltDataset(types.RLDataset):
                                      renderer_name=s.renderer_name, limits=limits, runs=str(folder),
                                      isolation=s.isolation, agent_password_key=s.agent_password_key,
                                      batch=index, group=g, max_training_dollars=s.max_training_dollars,
-                                     max_group_dollars=s.max_group_dollars)
+                                     max_group_dollars=s.max_group_dollars, skip_constant=s.skip_constant_groups,
+                                     settings=RewardSettings(cell_credit=s.cell_credit))
                 for g in range(s.groups_per_batch)]
 
 
@@ -361,6 +394,9 @@ class EltDatasetBuilder(types.RLDatasetBuilder):
     max_group_dollars: float | None = None
     max_run_dollars: float | None = None
     max_skipped_batches: int = 3
+    cell_credit: bool = False
+    skip_constant_groups: bool = False
+    stop_after_solved_batches: int | None = None
     model_name: str = MODEL
     renderer_name: str = RENDERER
 
@@ -370,14 +406,21 @@ class EltDatasetBuilder(types.RLDatasetBuilder):
 
 def config(run: Run, scripted_policy: bool = False) -> cookbook.Config:
     """The cookbook's Config for a run. Left at the cookbook's defaults: Adam (beta1 0.9, beta2 0.95, eps 1e-8),
-    temperature 1, one optimizer step per batch, no KL penalty. Ours: save_every=1, so every batch leaves a sampler
-    path that the next batch samples from, and the rollout strategy KeepValid in place of the loop's fail-fast.
+    temperature 1, one optimizer step per batch, no KL penalty. Ours: the rollout strategy KeepValid in place of the
+    loop's fail-fast, and the checkpoints. With save_every=1 every trained batch leaves a kept checkpoint (state and
+    sampler path). With save_every=N a kept checkpoint every N batches, and after every other trained batch the
+    state alone (the loop's rolling checkpoint, which replaces the one before), kept as long as a checkpoint is, so
+    a resume starts from the last trained batch either way.
 
     The loop samples from a model, so a kind that runs commands on this machine is refused. `scripted_policy` is for
     code that replaces Tinker with written replies (the tests)."""
     refuse_host_for_model(run.kind, scripted_policy)
     if run.isolation not in ISOLATION:
         raise ValueError(f"isolation must be one of {ISOLATION}")
+    if run.save_every < 1:
+        raise ValueError("save_every must be at least 1")
+    if run.stop_after_solved_batches is not None and run.stop_after_solved_batches < 1:
+        raise ValueError("stop_after_solved_batches must be at least 1")
     if not 1 <= run.min_valid() <= run.group_size:
         raise ValueError(f"min_valid_attempts must be between 1 and the group size ({run.group_size})")
     builder = EltDatasetBuilder(
@@ -385,11 +428,13 @@ def config(run: Run, scripted_policy: bool = False) -> cookbook.Config:
         agent_password_key=run.agent_password_key, group_size=run.group_size, groups_per_batch=run.groups_per_batch,
         batches=run.batches, max_turns=run.max_turns, wall_clock_seconds=run.wall_clock_minutes * 60,
         max_training_dollars=run.max_training_dollars, max_group_dollars=run.max_group_dollars,
-        max_run_dollars=run.max_run_dollars, max_skipped_batches=run.max_skipped_batches)
+        max_run_dollars=run.max_run_dollars, max_skipped_batches=run.max_skipped_batches, cell_credit=run.cell_credit,
+        skip_constant_groups=run.skip_constant_groups, stop_after_solved_batches=run.stop_after_solved_batches)
     made = cookbook.Config(
         learning_rate=run.learning_rate, dataset_builder=builder, model_name=MODEL, renderer_name=RENDERER,
         recipe_name="elt_bench_rlvr", max_tokens=run.limits().max_generation_tokens,
-        log_path=str(Path(run.out) / COOKBOOK), loss_fn=run.loss_fn, lora_rank=run.lora_rank, save_every=1,
+        log_path=str(Path(run.out) / COOKBOOK), loss_fn=run.loss_fn, lora_rank=run.lora_rank,
+        save_every=run.save_every, rolling_save_every=1 if run.save_every > 1 else 0, rolling_ttl_seconds=KEEP_SECONDS,
         remove_constant_reward_groups=run.remove_constant_reward_groups,
         rollout_error_tolerance=KeepValid(min_valid=run.min_valid()))
     if not isinstance(made.effective_rollout_strategy(), KeepValid):
@@ -401,7 +446,7 @@ def group_cost(group: dict) -> float:
     """What a recorded group cost at list price: its sampling, and its training unless it was skipped or stopped
     before the training step. A group recorded as about to train counts as trained."""
     cost = group["sampling"]["dollars_at_list_price"]
-    if not group.get("skipped") and not group.get("stopped_before_training"):
+    if not group.get("skipped") and not group.get("stopped_before_training") and not group.get("not_trained"):
         cost += group["training"]["dollars_at_list_price"]
     return cost
 
@@ -419,8 +464,17 @@ def spent(out: str | Path) -> dict:
 
 
 def why_stop(out: str | Path, records: list[dict], index: int, max_run_dollars: float | None,
-             max_skipped_batches: int) -> str | None:
+             max_skipped_batches: int, stop_after_solved_batches: int | None = None) -> str | None:
     """Should the run end before batch `index`? `records` are the batch records before it."""
+    if stop_after_solved_batches:
+        solved = 0
+        for record in sorted(records, key=lambda r: -r["batch"]):
+            if not record.get("solved"):
+                break
+            solved += 1
+        if solved >= stop_after_solved_batches:
+            return (f"in each of the last {solved} batches every valid attempt got reward 1 "
+                    f"(stop_after_solved_batches={stop_after_solved_batches}): the task is solved at these settings")
     skipped = 0
     for record in sorted(records, key=lambda r: -r["batch"]):
         if record["status"] != "skipped":
@@ -468,10 +522,16 @@ def finish(out: str | Path, upto: int | None = None) -> list[dict]:
     for row in _jsonl(log / "metrics.jsonl"):
         if row.get("step") is not None:
             metrics.setdefault(row["step"], {}).update(row)
+    # Saved after a batch (row["batch"] is the batch that samples from it): a kept checkpoint has a state path and a
+    # sampler path, a rolling one the state path alone. The first row of a batch is the one written right after the
+    # training step. A batch that trained nothing saved nothing: the weights stay those of the last row before it.
     saved: dict[int, dict] = {}
     for row in _jsonl(log / "checkpoints.jsonl"):
-        if row.get("batch") is not None and row.get("sampler_path"):
-            saved.setdefault(row["batch"], row)  # the first saved after a batch is the one the next batch samples from
+        if row.get("batch") is not None and (row.get("sampler_path") or row.get("state_path")):
+            first = saved.setdefault(row["batch"], {})
+            for key in ("sampler_path", "state_path"):
+                if row.get(key) and not first.get(key):
+                    first[key] = row[key]
     records = []
     for folder in sorted(out.glob("batch_[0-9]*")):
         index = int(folder.name.split("_")[1])
@@ -486,7 +546,8 @@ def finish(out: str | Path, upto: int | None = None) -> list[dict]:
         notes = []
         for g in groups:
             if g["constant_reward"]:
-                kept = ("dropped by the loop before training" if g["group"] in dropped else
+                kept = ("left out of training" if g.get("not_trained") else
+                        "dropped by the loop before training" if g["group"] in dropped else
                         "not dropped: the loop trained on it" if trained else "not dropped")
                 notes.append(f"group {g['group']}: CONSTANT REWARD, all {g['group_size']} attempts got "
                              f"{g['rewards'][0] if g['rewards'] else None}. Every advantage is 0, so it gives no "
@@ -495,18 +556,26 @@ def finish(out: str | Path, upto: int | None = None) -> list[dict]:
                 notes.append(f"group {g['group']}: STOPPED BEFORE TRAINING: {g['stopped_before_training']}")
             if g.get("skipped"):
                 notes.append(f"group {g['group']}: SKIPPED, nothing trained: {g['skipped']}")
+            if g.get("not_trained"):
+                notes.append(f"group {g['group']}: NOT TRAINED: {g['not_trained']}")
             for x in g.get("invalid_attempts", []):
                 notes.append(f"group {g['group']}: INVALID ATTEMPT {x['attempt_id']} (position {x['index']}), left out "
                              f"of training: {x['reason']}")
         if not groups:
             notes.append("no group was graded: the batch stopped before the loop asked for group rewards "
                          "(see the attempt reports and the loop's logs.log)")
-        before, after = saved.get(index), saved.get(index + 1)
+        last = max((b for b in saved if b <= index), default=None)  # the last save before this batch sampled
+        before, after = saved.get(last) if last is not None else None, saved.get(index + 1) if trained else None
         skipped = bool(groups) and all(g.get("skipped") for g in groups)
+        left_out = bool(groups) and all(g.get("not_trained") or g.get("skipped") for g in groups) and not skipped
+        dropped = sorted({*dropped, *(g["group"] for g in groups if g.get("not_trained"))})
         record = {
             "batch": index,
-            "status": ("trained" if trained else "skipped" if skipped else
-                       "sampled and graded, not trained" if groups else "failed before grading"),
+            "status": ("trained" if trained else "skipped" if skipped else NOT_TRAINED if left_out
+                       else "sampled and graded, not trained" if groups else "failed before grading"),
+            # every valid attempt of every group got reward 1 (a skipped batch is not solved)
+            "solved": bool(groups) and all(not g.get("skipped") and g["rewards"] and min(g["rewards"]) >= SOLVED
+                                           for g in groups),
             "valid_attempts": [g["group_size"] for g in groups],
             "invalid_attempts": [len(g.get("invalid_attempts", [])) for g in groups],
             "cost_at_list_price": round(sum(group_cost(g) for g in groups), 4),
@@ -515,11 +584,14 @@ def finish(out: str | Path, upto: int | None = None) -> list[dict]:
             "training_signal": bool(groups) and any(not g["constant_reward"] for g in groups
                                                     if g["group"] not in dropped and not g.get("skipped")),
             "notes": notes,
-            "sampler_path_before": before["sampler_path"] if before else None,
+            # the weights this batch sampled from: the sampler path if that save was a kept checkpoint, and the
+            # training state saved at the same moment (what a resume loads)
+            "sampler_path_before": before.get("sampler_path") if before else None,
+            "state_path_before": before.get("state_path") if before else None,
+            "weights_before_saved_after_batch": last - 1 if last is not None else None,
             "sampler_before_note": None if before else (
-                f"{settings.get('model', MODEL)} with a new LoRA adapter (nothing trained yet, no saved path)"
-                if index == 0 else "no saved path found for the weights this batch sampled from"),
-            "sampler_path_after": after["sampler_path"] if after else None,
+                f"{settings.get('model', MODEL)} with a new LoRA adapter (nothing trained yet, no saved path)"),
+            "sampler_path_after": after.get("sampler_path") if after else None,
             "state_path_after": after.get("state_path") if after else None,
             "training_metrics": row if trained else None,
             "loop_metrics": row,
@@ -601,6 +673,7 @@ async def train(run: Run, resume: bool = False, scripted_policy: bool = False) -
                 "max_tokens_per_turn": made.max_tokens, "temperature": made.temperature,
                 "adam": {"beta1": 0.9, "beta2": 0.95, "eps": 1e-8}, "num_substeps": made.num_substeps,
                 "rollout_strategy": type(made.effective_rollout_strategy()).__name__, "save_every": made.save_every,
+                "rolling_save_every": made.rolling_save_every, "reward_settings": run.reward_settings().as_dict(),
                 "min_valid": run.min_valid(), "resumed_at_batch": resumed_at, "set_aside_by_resume": moved,
                 "prices_per_million": PRICE, "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     (out / RUN).write_text(json.dumps(settings, indent=1))
@@ -611,8 +684,10 @@ async def train(run: Run, resume: bool = False, scripted_policy: bool = False) -
     started, error, stopped = time.time(), None, None
     try:
         await cookbook.main(made)
-    except RunStopped as e:  # on purpose, before a batch: every trained batch already has its weights saved
+    except RunStopped as e:  # on purpose, before a batch: every trained batch has its weights saved
         stopped = str(e)
+        # a rolling save is started after a training step and not waited for: let the last one finish
+        await asyncio.gather(*(t for t in asyncio.all_tasks() if t.get_name().startswith(ROLLING)), return_exceptions=True)
         logger.warning("RUN STOPPED %s", stopped)
     except BaseException as e:  # the records below are written however the loop ended
         error = f"{type(e).__name__}: {e}"
@@ -636,8 +711,9 @@ async def train(run: Run, resume: bool = False, scripted_policy: bool = False) -
             "invalid_attempts": sum(sum(r["invalid_attempts"]) for r in records),
             "batches_recorded": [{k: r[k] for k in ("batch", "status", "rewards", "advantages", "valid_attempts",
                                                      "invalid_attempts", "cost_at_list_price", "constant_reward_groups",
-                                                     "dropped_groups", "training_signal", "sampler_path_before",
-                                                     "sampler_path_after")} for r in records]})
+                                                     "dropped_groups", "training_signal", "solved", "sampler_path_before",
+                                                     "state_path_before", "sampler_path_after", "state_path_after")}
+                                 for r in records]})
         (out / RUN).write_text(json.dumps(settings, indent=1, default=str))
     return records
 
@@ -655,8 +731,12 @@ def describe(records: list[dict]) -> str:
                          f"${g['training']['dollars_at_list_price']} at list price")
         for note in r["notes"]:
             lines.append(f"  NOTE {note}")
-        lines.append(f"  sampler before: {r['sampler_path_before'] or r['sampler_before_note']}")
-        lines.append(f"  sampler after:  {r['sampler_path_after']}")
+        lines.append(f"  weights sampled from: {r['sampler_path_before'] or r.get('state_path_before') or r['sampler_before_note']}")
+        lines.append(f"  saved after: sampler {r['sampler_path_after']}, state {r.get('state_path_after')}")
+        rules = [a["report"].get("reward_by_rule") for g in r["groups"] for a in g["attempts"]]
+        if rules and all(rules):
+            lines.append(f"  rewards by rule: column {[x['column_rule'] for x in rules]}")
+            lines.append(f"                   cell   {[x['cell_rule'] for x in rules]}")
         if r["training_metrics"]:
             shown = {k: v for k, v in r["training_metrics"].items() if k.startswith(("optim/", "tokens/", "cost/"))}
             lines.append(f"  training metrics: {json.dumps(shown, default=str)}")

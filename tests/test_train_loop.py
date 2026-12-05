@@ -15,7 +15,6 @@ import json
 import logging
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -30,26 +29,10 @@ from tinker_cookbook.rl import train as cookbook  # noqa: E402
 sys.path.insert(0, str(Path(__file__).parent))
 import test_env_loop as loop  # noqa: E402  (its scripted replies: call, turn, oracle_turns)
 
-from elt_rlvr import redact, train  # noqa: E402
+from elt_rlvr import redact, stand_in, train  # noqa: E402
 from elt_rlvr.env import MODEL, EltEnvGroupBuilder  # noqa: E402
 
 PLANT = "plant-7f3a9c1e5b2d4860"  # stands for a secret an attempt was given and printed
-
-
-class Done:
-    """A Tinker future that is already finished: it can be awaited or asked for its result."""
-
-    def __init__(self, value):
-        self.value = value
-
-    def __await__(self):
-        return self._get().__await__()
-
-    async def _get(self):
-        return self.value
-
-    def result(self):
-        return self.value
 
 
 def local_parts(parts: list[str]):
@@ -67,63 +50,6 @@ def local_parts(parts: list[str]):
     return script
 
 
-class ScriptedSampler:
-    """Where Tinker's sampling client would be. A prompt names its attempt (the container name in the system prompt),
-    and each attempt plays the replies script(index in the group, attempt) gives it."""
-
-    def __init__(self, tok, made: dict, script, weights=None):
-        self.tok, self.made, self.script, self.scripts, self.calls = tok, made, script, {}, 0
-        self.last, self.watch, self.watched = {}, None, []  # last reply per position; a file to look for at each call
-        self.weights = weights  # the saved state this sampler stands for (None: a new adapter)
-        self.batches = []  # the batch folder of every sampling call, in order
-
-    async def sample(self, prompt, num_samples, sampling_params):
-        text = self.tok.decode(prompt.to_ints())
-        attempt_id = next(i for i in self.made if i in text)
-        index, attempt = self.made[attempt_id]
-        if attempt_id not in self.scripts:
-            self.scripts[attempt_id] = list(self.script(index, attempt))
-        self.calls += 1
-        self.batches.append(attempt.area.run_dir.parent.name)
-        if self.watch is not None:
-            self.watched.append((attempt.area.run_dir.parent.name, self.watch.is_file()))
-        reply = self.scripts[attempt_id].pop(0)
-        if callable(reply):  # a hook: returns the reply, or raises as a failing sampling call would
-            reply = reply()
-        tokens = self.tok.encode(reply, add_special_tokens=False)
-        self.last[index] = tokens
-        sequence = SimpleNamespace(tokens=tokens, logprobs=[-0.5] * len(tokens), stop_reason="stop", sequence_id=None)
-        return SimpleNamespace(sequences=[sequence], prompt_cache_hit_tokens=0)
-
-
-class FakeTraining:
-    """Where Tinker's training client would be. Keeps what it is sent; changes no weight."""
-
-    def __init__(self, sampler):
-        self.sampler, self.sent, self.adam, self.sampled_from = sampler, [], [], []
-
-    def forward_backward(self, data, loss_fn=None, loss_fn_config=None):
-        self.sent.append((loss_fn, list(data)))
-        return Done(SimpleNamespace(loss_fn_outputs=[{"logprobs": d.loss_fn_inputs["logprobs"]} for d in data], metrics={}))
-
-    def optim_step(self, adam):
-        self.adam.append(adam)
-        return Done(SimpleNamespace(metrics={"optim/stand_in_steps": float(len(self.adam))}))
-
-    def save_weights_and_get_sampling_client(self, **_):
-        return Done(self.sampler)
-
-    def save_state(self, name, ttl_seconds=None):
-        return Done(SimpleNamespace(path=f"tinker://stand-in/state/{name}"))
-
-    def save_weights_for_sampler(self, name, ttl_seconds=None):
-        return Done(SimpleNamespace(path=f"tinker://stand-in/sampler/{name}"))
-
-    def create_sampling_client(self, path, **_):
-        self.sampled_from.append(path)
-        return Done(self.sampler)
-
-
 @pytest.fixture
 def tinker_stand_in(monkeypatch):
     """Replace only Tinker's service inside the cookbook's loop, and undo what the loop does to logging."""
@@ -131,38 +57,12 @@ def tinker_stand_in(monkeypatch):
         tok = tokenizer_utils.get_tokenizer(MODEL)
     except Exception as e:  # noqa: BLE001: no network and no cached tokenizer
         pytest.skip(f"tokenizer for {MODEL} not available: {type(e).__name__}")
-    made, state = {}, SimpleNamespace(asked=None, training=None, sampler=None, script=None, resumed_from=[])
+    made, state = {}, stand_in.new_state()
 
     def use(script):  # a list of parts for the local task, or script(index, attempt) -> replies
-        state.script = local_parts(script) if isinstance(script, list) else script
-        state.asked, state.resumed_from = None, []
-        state.sampler = ScriptedSampler(tok, made, state.script)
-        state.training = FakeTraining(state.sampler)
-        return state
+        return stand_in.use(state, tok, made, local_parts(script) if isinstance(script, list) else script)
 
-    class Service:
-        def __init__(self, **_):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            return False
-
-        async def create_lora_training_client(self, model, rank=None, user_metadata=None):
-            state.asked = (model, rank)
-            return state.training
-
-        async def create_training_client_from_state_with_optimizer(self, path, user_metadata=None):
-            # a resumed run: a new training client loaded from a saved state, and a sampler that stands for it
-            state.resumed_from.append(path)
-            state.sampler = ScriptedSampler(tok, made, state.script, weights=path)
-            state.training = FakeTraining(state.sampler)
-            return state.training
-
-        def create_rest_client(self):  # the loop asks the checkpoint for its renderer name; it goes on without
-            raise ValueError("the stand-in has no REST client")
+    Service = stand_in.service_class(state, tok, made)
 
     make_envs = EltEnvGroupBuilder.make_envs
 

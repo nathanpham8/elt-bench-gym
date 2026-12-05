@@ -163,12 +163,14 @@ class ContainerSandbox:
     # ---- during the attempt
 
     def exec(self, area: Area, command: str, workdir: str = WORKDIR, timeout: float | None = None,
-             cap: int = OUTPUT_CAP) -> CommandResult:
-        """One shell command inside the container, as the attempt's user, with a time limit and capped output."""
+             cap: int = OUTPUT_CAP, env: dict[str, str] | None = None) -> CommandResult:
+        """One shell command inside the container, as the attempt's user, with a time limit and capped output.
+        `env` adds variables for this command only; they are handed over by name, so no value is on a command line."""
         seconds = int(timeout or self.command_seconds)
         start = time.time()
-        cmd = ["docker", "exec", "-w", workdir, self.name(area), "timeout", "-k", "5", str(seconds), "bash", "-c", command]
-        code, text, timed_out = run_capped(cmd, cap, seconds + 30)
+        cmd = ["docker", "exec", *(x for k in (env or {}) for x in ("-e", k)), "-w", workdir, self.name(area),
+               "timeout", "-k", "5", str(seconds), "bash", "-c", command]
+        code, text, timed_out = run_capped(cmd, cap, seconds + 30, env={**os.environ, **env} if env else None)
         if code == 124 or timed_out:
             text += f"\n[command stopped after the {seconds} second limit]"
         return CommandResult(text, "", code, {"seconds": round(time.time() - start, 3)})
@@ -180,9 +182,10 @@ class ContainerSandbox:
         code, text, _ = run_capped(cmd, OUTPUT_CAP, 120, stdin=data)
         return CommandResult(text, "", code)
 
-    def run(self, area: Area, argv: list[str], cwd: str = ".", timeout: float | None = None) -> tuple[int, str]:
+    def run(self, area: Area, argv: list[str], cwd: str = ".", timeout: float | None = None,
+            env: dict[str, str] | None = None) -> tuple[int, str]:
         """For scripted attempts and the rebuild check: argv run in /workspace/<cwd>."""
-        r = self.exec(area, shlex.join(argv), posixpath.normpath(posixpath.join(WORKDIR, cwd)), timeout)
+        r = self.exec(area, shlex.join(argv), posixpath.normpath(posixpath.join(WORKDIR, cwd)), timeout, env=env)
         return r.exit_code, r.stdout
 
     def session(self, area: Area) -> "GuardedSession":

@@ -41,10 +41,11 @@ class LocalSandbox:
     def session(self, area: Area) -> "LocalSession":
         return LocalSession(self, area)
 
-    def run(self, area: Area, argv: list[str], cwd: str = ".", timeout: float = 300) -> tuple[int, str]:
+    def run(self, area: Area, argv: list[str], cwd: str = ".", timeout: float = 300,
+            env: dict[str, str] | None = None) -> tuple[int, str]:
         exe = Path(sys.executable).parent / argv[0]
         argv = [str(exe) if exe.exists() else argv[0], *argv[1:]]
-        p = subprocess.Popen(argv, cwd=self.workspace(area) / cwd, env={**os.environ, **DBT_ENV}, text=True,
+        p = subprocess.Popen(argv, cwd=self.workspace(area) / cwd, env={**os.environ, **DBT_ENV, **(env or {})}, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         self._groups.setdefault(area.attempt_id, []).append(p.pid)
         try:
@@ -129,7 +130,8 @@ class DockerSandbox:
     def start(self, area: Area, task=None) -> None:
         return None  # one container per command: nothing to start
 
-    def run(self, area: Area, argv: list[str], cwd: str = ".", timeout: float = 300) -> tuple[int, str]:
+    def run(self, area: Area, argv: list[str], cwd: str = ".", timeout: float = 300,
+            env: dict[str, str] | None = None) -> tuple[int, str]:
         mounts = [f"{self.workspace(area)}:/workspace"]
         mounts += [f"{host}:{inside}" for host, inside in self.dest.mounts(area).items()]
         name = f"attempt_{area.attempt_id}_{len(os.listdir(self.workspace(area)))}_{os.getpid()}"
@@ -137,9 +139,10 @@ class DockerSandbox:
                "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--tmpfs", "/tmp",
                "--memory", "2g", "--pids-limit", "256", "-e", "HOME=/tmp",
                *(x for k, v in DBT_ENV.items() for x in ("-e", f"{k}={v}")),
+               *(x for k in (env or {}) for x in ("-e", k)),  # by name: the values never appear on a command line
                *(x for m in mounts for x in ("-v", m)), "-w", f"/workspace/{cwd}", self.IMAGE, *argv]
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env={**os.environ, **(env or {})})
             return p.returncode, _cap(p.stdout + p.stderr)
         except subprocess.TimeoutExpired:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True)

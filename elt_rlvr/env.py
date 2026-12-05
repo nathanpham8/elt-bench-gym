@@ -52,7 +52,7 @@ from tinker_cookbook.tool_use.agent_tool_message_env import AgentToolMessageEnv
 from elt_rlvr import prompts
 from elt_rlvr.backends import backend
 from elt_rlvr.episode import Attempt
-from elt_rlvr.settings import DEFAULT_ISOLATION
+from elt_rlvr.settings import DEFAULT, DEFAULT_ISOLATION, RewardSettings
 from elt_rlvr.tasks import REPO
 from elt_rlvr.tools import EltTools
 
@@ -318,13 +318,13 @@ class EltEnvGroupBuilder(types.EnvGroupBuilder):
     def __init__(self, task_name: str, group_size: int, *, kind: str = "snowflake", mode: str = "transform_only",
                  model_name: str = MODEL, renderer_name: str = RENDERER, limits: Limits = Limits(),
                  runs: str = str(REPO / "runs"), rebuild: bool = True, isolation: str = DEFAULT_ISOLATION,
-                 agent_password_key: str | None = None):
+                 agent_password_key: str | None = None, settings: RewardSettings = DEFAULT):
         if mode == "full" and group_size > 1:
             # full mode tells an attempt's Airbyte resources apart by "new since the snapshot": one attempt at a time
             raise NotImplementedError("full-mode attempts run one at a time for now")
         self.task_name, self.group_size, self.kind, self.mode = task_name, group_size, kind, mode
         self.model_name, self.renderer_name, self.limits = model_name, renderer_name, limits
-        self.runs, self.rebuild = runs, rebuild
+        self.runs, self.rebuild, self.settings = runs, rebuild, settings  # settings: what the reward is computed with
         self.isolation, self.agent_password_key = isolation, agent_password_key  # Snowflake only (settings.ISOLATION)
         self._attempts: list[Attempt] = []  # the group made last
         self._made: list[Attempt] = []  # every attempt this builder started (a retry strategy calls make_envs again)
@@ -338,7 +338,7 @@ class EltEnvGroupBuilder(types.EnvGroupBuilder):
         task, dest, sandbox = backend(self.kind, self.task_name, self.mode, Path(self.runs),
                                       isolation=self.isolation, agent_password_key=self.agent_password_key)
         log = Path(self.runs) / "run_log.jsonl"
-        self._attempts = [Attempt(task, dest, sandbox, mode=self.mode, rebuild=self.rebuild, log=log)
+        self._attempts = [Attempt(task, dest, sandbox, mode=self.mode, settings=self.settings, rebuild=self.rebuild, log=log)
                           for _ in range(self.group_size)]
         self._made.extend(self._attempts)
         started = await asyncio.gather(*(asyncio.to_thread(a.start) for a in self._attempts))

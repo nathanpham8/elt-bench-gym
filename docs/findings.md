@@ -657,3 +657,25 @@ on human_resources, 8 on wall_fasteners). The default stays the column rule.
   All-0 and all-NULL columns are excluded from credit; single cells that are 0 or NULL are not.
 - The partial factor in the sensitivity table (0, 0.25, 0.5, 0.75; 50 saved attempts, 6 groups): the share of
   non-constant groups does not move. At 0 the order changes in three groups (new ties), at 0.75 in one.
+
+### Rebuild check repaired, launch settings, the stock password walk (2026-12-04, night)
+- Expected the two honest causes of "differs" to be on our side. They were: the rerun did not have the environment
+  variables the attempt had exported in the command that ran dbt, and it left out installed dbt packages. Changed:
+  the rerun gets the variables the project reads with `env_var()`, taken from the attempt's commands, with the old
+  area's names replaced, and runs `dbt deps` when the attempt had installed packages. The single result `error`
+  became four: same, failed_on_our_side, project_error, differs.
+- Reran on all 42 saved model attempts (`scripts/rebuild_saved.py`): 34 same, 4 project_error, 4 differs, 0 failed
+  on our side. Among the 31 that earned credit (the ones a live run checks): 28 same, 2 project_error, 1 differs.
+  Before, 10 of those 31 said "differs". All 8 that are left are human_resources at 40 turns and all 8 stopped at
+  the turn cap. By their commands, 5 changed project files after their last dbt run and 2 never ran dbt, so the
+  saved files are not what built the graded state; 1 is not explained. The 3 that earned credit are among the 5.
+- Expected shared mode to need nothing of ours on an account that takes passwords. Saw it hold against a stand-in
+  account that accepts only user name and password: graded, reward 1, no key pair, token or role statement. Not
+  run against a live password account (ours refuses passwords).
+- Expected a constant group to be dropped by the cookbook's `remove_constant_reward_groups`. Saw that with one group
+  per batch it keeps the group and trains on it. Changed: our group builder leaves such a group out itself
+  (`--skip-constant-groups`).
+- Saw in a stand-in run interrupted in its third batch (as Ctrl+C would): the process ended in 3 seconds, no
+  container and no area was left, and the resume loaded the state saved after the second batch.
+- The sensitivity table counted 51 attempts on Dec 4 morning and 50 in the evening: the morning run was also given
+  the folder of the direct-load audit attempt (one full-mode report).

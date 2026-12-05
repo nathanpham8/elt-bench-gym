@@ -45,7 +45,13 @@ Grader, reward and local test (built 2026-12-02)
 - Rebuild check: when an attempt earned credit and left a dbt project, that project runs again on a new area and is
   graded; the report records whether every table came out the same. Log only. The project is the attempt's own
   files, so the copy takes regular files only and never follows a link, every file is created new inside the new
-  area's workspace, the dbt run has a time limit (600 seconds for the check), and any error is the result `error`.
+  area's workspace, and the dbt run has a time limit (600 seconds for the check). The rerun is given what the
+  attempt's own run had and the files do not hold: the environment variables the attempt set in its commands, when
+  the project reads them with `env_var()` (the old area's database, role and password in their values replaced by
+  the new area's), and its dbt packages, installed again with `dbt deps` when the attempt had installed them. Four
+  results: `same`; `differs` (dbt ran, a table grades differently); `project_error` (the project cannot be copied,
+  or dbt fails on the fresh copy and the result differs); `failed_on_our_side` (the new area, the time limit,
+  `dbt deps`, or anything unforeseen). `scripts/rebuild_saved.py` runs the check again on saved attempts.
 - Sandboxes: LocalSandbox (plain process: proves grading and scores) and DockerSandbox (no network, sees only its
   workspace and warehouse folder: also proves isolation). Same test, `--docker` flag.
 - Versions: the local environment uses the official evaluation run's pandas 3.0.6 and numpy 1.26.4, so the comparator

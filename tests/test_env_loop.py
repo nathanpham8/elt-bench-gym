@@ -20,10 +20,7 @@ from tinker_cookbook.rl.rollouts import do_single_rollout  # noqa: E402
 from elt_rlvr.destinations.base import DestinationDown  # noqa: E402
 from elt_rlvr.env import MODEL, RENDERER, EltEnvGroupBuilder, InvalidAttempt, Limits, backend, build_env  # noqa: E402
 from elt_rlvr.episode import Attempt  # noqa: E402
-from elt_rlvr.scripted import ATTEMPTS  # noqa: E402
-
-END = "<|im_end|>"
-
+from elt_rlvr.stand_in import END, call, oracle_turns, turn  # noqa: E402, F401
 
 @pytest.fixture(scope="module")
 def renderer():
@@ -32,15 +29,6 @@ def renderer():
     except Exception as e:  # noqa: BLE001: no network and no cached tokenizer
         pytest.skip(f"tokenizer for {MODEL} not available: {type(e).__name__}")
     return get_renderer(RENDERER, tok), tok
-
-
-def call(name, **args):
-    params = "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in args.items())
-    return f"<tool_call>\n<function={name}>\n{params}</function>\n</tool_call>"
-
-
-def turn(thought, *calls):
-    return thought + "\n\n" + "\n".join(calls) + END
 
 
 class Scripted(TokenCompleter):
@@ -71,20 +59,6 @@ def run(attempt, renderer, turns, limits=Limits(), stop_reason="stop"):
     policy = Scripted(tok, turns, stop_reason)
     trajectory = asyncio.run(do_single_rollout(policy, env))
     return attempt.report, trajectory, env, policy
-
-
-def oracle_turns(attempt):
-    profile = json.dumps(attempt.dest.dbt_profile(attempt.area, attempt.sandbox.inside))  # the path as the attempt sees it
-    project = json.dumps({"name": "attempt", "version": "1.0", "profile": "elt",
-                          "models": {"attempt": {"+materialized": "table"}}})
-    writes = [call("write_file", path="elt/project/dbt_project.yml", content=project),
-              call("write_file", path="/workspace/elt/project/profiles.yml", content=profile)]
-    writes += [call("write_file", path=f"elt/project/models/{m}.sql", content=sql)
-               for m, sql in ATTEMPTS["oracle"]["models"].items()]
-    return [turn("I will look at the task files.", call("bash", command="ls /workspace && head -5 data_model.yaml")),
-            turn("I will write the dbt project.", *writes),
-            turn("I will run it.", call("bash", command="cd /workspace/elt/project && dbt run --profiles-dir .")),
-            turn("The tables are built.", call("submit"))]
 
 
 def gone(attempt):

@@ -1,6 +1,8 @@
 """RL training on one ELT-Bench task with tinker-cookbook's training loop (requirement 3).
 
     python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40 --dry-run   # no Tinker call, no cost
+    python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40 --stand-in  # the whole loop with
+                                                              # written replies in place of Tinker: no Tinker call, no cost
     python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40             # costs money
 
 Each batch: one group of 8 attempts at the task with the current weights, each graded by execution; rewards centered
@@ -82,6 +84,22 @@ def main() -> int:
     ap.add_argument("--min-valid-attempts", type=int, default=None,
                     help="a group is trained on with at least this many valid attempts, else its batch is skipped "
                          "(default: half the group, rounded up)")
+    ap.add_argument("--save-every", type=int, default=d.save_every,
+                    help="a kept checkpoint (state and sampler weights) after every this many trained batches. Above "
+                         "1, the state alone is also saved after every other trained batch, replacing the one "
+                         "before, so --resume always starts from the last trained batch")
+    ap.add_argument("--cell-credit", action="store_true",
+                    help="train on the cell rule for partial credit instead of the column rule (every report holds "
+                         "the reward under both)")
+    ap.add_argument("--skip-constant-groups", action="store_true",
+                    help="leave a group whose valid attempts all got the same reward out of training: no training "
+                         "pass and no training cost for it (its advantages are all 0)")
+    ap.add_argument("--stop-after-solved-batches", type=int, default=0,
+                    help="stop cleanly after this many batches in a row in which every valid attempt got reward 1 "
+                         "(0: never)")
+    ap.add_argument("--stand-in", action="store_true",
+                    help="run the whole loop with Tinker replaced by written replies and a training client that "
+                         "changes nothing (elt_rlvr/stand_in.py): no Tinker call, no cost. Local task only")
     ap.add_argument("--print-rollouts", action="store_true", help="let the loop log the full text of sampled attempts")
     ap.add_argument("--resume", action="store_true", help="continue a run that already has checkpoints in --out")
     ap.add_argument("--dry-run", action="store_true", help="build the settings and print them; no Tinker call")
@@ -98,7 +116,10 @@ def main() -> int:
         learning_rate=args.learning_rate, remove_constant_reward_groups=args.remove_constant_reward_groups,
         max_training_dollars=args.max_training_dollars or None, max_group_dollars=args.max_group_dollars or None,
         max_run_dollars=args.max_run_dollars or None, min_valid_attempts=args.min_valid_attempts,
-        print_rollouts=args.print_rollouts)
+        save_every=args.save_every, cell_credit=args.cell_credit, skip_constant_groups=args.skip_constant_groups,
+        stop_after_solved_batches=args.stop_after_solved_batches or None, print_rollouts=args.print_rollouts)
+    if args.stand_in and args.task != "wall_fasteners":
+        ap.error("--stand-in has written replies for wall_fasteners only")
     train.check_out(Path(run.out), args.resume)
     config = train.config(run)
     if args.dry_run:
@@ -108,14 +129,28 @@ def main() -> int:
                           "loss_fn": config.loss_fn, "lora_rank": config.lora_rank, "learning_rate": config.learning_rate,
                           "max_tokens_per_turn": config.max_tokens, "temperature": config.temperature,
                           "rollout_strategy": type(config.effective_rollout_strategy()).__name__,
+                          "save_every": config.save_every, "rolling_save_every": config.rolling_save_every,
+                          "reward_settings": run.reward_settings().as_dict(),
                           "batches_in_dataset": len(dataset), "attempts_in_all": len(dataset) * run.group_size * run.groups_per_batch,
                           "cookbook_log_path": config.log_path}, indent=1))
         print("dry run: nothing sampled, nothing trained, nothing written")
         return 0
-    load_env_file()
     stopped = None
     try:
-        records = asyncio.run(train.train(run, resume=args.resume))
+        if args.stand_in:
+            from elt_rlvr import stand_in
+            print("STAND-IN: written replies in place of Tinker. Nothing is sampled from a model, no weight changes, "
+                  "nothing is spent. Dollar figures below are what the same tokens would cost at list price.")
+            with stand_in.installed() as state:
+                records = asyncio.run(train.train(run, resume=args.resume))
+            print(f"STAND-IN: optimizer steps {len(state.training.adam)}; training client "
+                  f"{'loaded from ' + state.resumed_from[-1] if state.resumed_from else 'new (' + str(state.asked) + ')'}; "
+                  f"sampling calls by batch "
+                  f"{ {b: state.sampler.batches.count(b) for b in sorted(set(state.sampler.batches))} }; "
+                  f"this sampler stands for {state.sampler.weights or 'a new adapter'}")
+        else:
+            load_env_file()
+            records = asyncio.run(train.train(run, resume=args.resume))
     finally:
         if (Path(run.out) / train.RUN).is_file():
             print(train.describe(train.finish(run.out)))
@@ -124,12 +159,13 @@ def main() -> int:
             print(f"spent at list price: ${summary.get('spent', {}).get('dollars_at_list_price')}; batches skipped: "
                   f"{summary.get('batches_skipped')}; invalid attempts: {summary.get('invalid_attempts')}")
             if stopped:
-                print(f"RUN STOPPED {stopped}\nweights last saved: {summary.get('last_saved_sampler_path')}\n"
+                print(f"RUN STOPPED {stopped}\nweights last saved: {summary.get('last_saved_state_path')}\n"
                       f"to go on: the same command with --resume")
             print(f"run folder: {run.out}")
     if stopped:
         return 3
-    return 0 if len(records) == run.batches and all(r["status"] == "trained" for r in records) else 2
+    done = ("trained", train.NOT_TRAINED)  # a constant group left out on purpose is not a failure
+    return 0 if len(records) == run.batches and all(r["status"] in done for r in records) else 2
 
 
 if __name__ == "__main__":

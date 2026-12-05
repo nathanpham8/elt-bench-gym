@@ -127,6 +127,16 @@ If the Snowflake account refuses password logins for service users (newer accoun
 task's `config.yaml` cannot log in. Put a token for the agent user in the environment and name it:
 `export SNOWFLAKE_AGENT_PAT=...` and add `--agent-password-key SNOWFLAKE_AGENT_PAT` (`docs/isolation.md`).
 
+What was tested of the stock password login. Our own account refuses passwords, so the default mode with the stock
+passwords has never run against a live account. Tested without one (`tests/test_stock_password_login.py`): the
+Snowflake connector is replaced by a stand-in account that accepts only a user name with its password, and shared
+mode is walked from the two stock credential files (the grader login in `snowflake_credential.json`, the agent
+login with the stock password in the task's `config.yaml`) through ELT-Bench's own `prepare_destination`, the
+attempt's own login, sealing, grading and the drop, to a graded attempt with reward 1. No step sends a key pair, a
+token or a role statement. Tested live (`tests/test_shared_mode.py`): the same path on our account with a token
+typed into the password field. Not tested anywhere: that a real password account answers the same statements the
+same way, and Airbyte and dbt logging in with the stock password.
+
 Each attempt gets its own Snowflake database and its own container: ELT-Bench's task image behind ELT-Bench's
 network guard, which lets it reach Snowflake (and in full mode Airbyte and the task's sources) and nothing else. The
 model loop is tinker-cookbook's tool-using environment with ELT-Bench's prompts (`docs/prompt_changes.md` lists the
@@ -174,7 +184,14 @@ container with no network.
 ```
 
 `tests/test_train_loop.py` runs the same code without Tinker (a scripted policy in place of the sampler, a stand-in
-in place of the trainer), on the local task without credentials and on human_resources with them.
+in place of the trainer), on the local task without credentials and on human_resources with them. The same stand-in
+runs from the command line: add `--stand-in` to a wall_fasteners command and the whole loop runs with written
+replies, no Tinker call and no cost, to check a launch command before paying for it.
+
+Settings for a longer run (`docs/training.md`): `--save-every N` (a kept checkpoint every N batches, and the state
+after every batch so `--resume` starts from the last trained batch), `--cell-credit` (train on the cell rule),
+`--skip-constant-groups` (no training pass for a group whose attempts all got the same reward),
+`--stop-after-solved-batches N`, `--max-run-dollars`.
 
 ## Reports
 
@@ -196,7 +213,8 @@ whose rewards are not all equal and whether the ranking of attempts changes.
 - `tests/`: unit tests and the local integration test
 - `docker/attempt.Dockerfile`, `requirements-attempt.txt`: the image for local attempts (dbt and DuckDB, no network)
 - `scripts/`: `run_rollout.py` (one model attempt), `run_group.py` (a group), `train.py` (training),
-  `audit_table.py`, `sensitivity_table.py`, `reward_evidence.py`
+  `audit_table.py`, `sensitivity_table.py`, `compare_credit.py`, `rebuild_saved.py` (the rebuild check again on
+  saved attempts), `reward_evidence.py`
 - `scripts/setup/`: setup for the full benchmark (Snowflake, Airbyte). `scripts/up.sh` brings the machine back after a restart.
 - `docs/design.md`: design decisions. `docs/findings.md`: what we expected, what we saw, what we changed.
   `docs/isolation.md`: the two isolation modes and what each needs. `docs/training.md`: the training command.
