@@ -212,9 +212,10 @@ whose rewards are not all equal and whether the ranking of attempts changes.
 - `tasks/wall_fasteners/`: the local task. `scripts/checks/` holds its checks (see its README).
 - `tests/`: unit tests and the local integration test
 - `docker/attempt.Dockerfile`, `requirements-attempt.txt`: the image for local attempts (dbt and DuckDB, no network)
-- `scripts/`: `run_rollout.py` (one model attempt), `run_group.py` (a group), `train.py` (training),
-  `audit_table.py`, `sensitivity_table.py`, `compare_credit.py`, `rebuild_saved.py` (the rebuild check again on
-  saved attempts), `reward_evidence.py`
+- `scripts/`: `run_rollout.py` (one model attempt), `run_group.py` (a group; `--model-path` samples from saved
+  weights), `train.py` (training), `analyze_run.py` (a finished run: slope of reward on batch number with a fixed
+  rule, per-batch table, plot), `audit_table.py`, `sensitivity_table.py`, `compare_credit.py`, `rebuild_saved.py`
+  (the rebuild check again on saved attempts), `reward_evidence.py`
 - `scripts/setup/`: setup for the full benchmark (Snowflake, Airbyte). `scripts/up.sh` brings the machine back after a restart.
 - `docs/design.md`: design decisions. `docs/findings.md`: what we expected, what we saw, what we changed.
   `docs/isolation.md`: the two isolation modes and what each needs. `docs/training.md`: the training command.

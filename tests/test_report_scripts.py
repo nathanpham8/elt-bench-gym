@@ -228,3 +228,75 @@ def test_rebuild_saved_reads_the_attempts_commands_and_counts_outcomes_by_task_a
                          "| b | transform_only | not recorded | 3 | 0 | 1 | 1 | 0 | 1 |",
                          "| all | | | 6 | 2 | 1 | 1 | 1 | 1 |"]
     assert script.kind_of("wall_fasteners") == "local_container" and script.kind_of("human_resources") == "snowflake"
+
+
+def _saved_run(folder, rewards_by_batch, not_trained=()):
+    """A run folder as scripts/train.py leaves it, reduced to what analyze_run reads."""
+    folder.mkdir()
+    (folder / "run.json").write_text(json.dumps({"out": str(folder), "task": "t", "invalid_attempts": 0,
+                                                 "reward_settings": {"cell_credit": True}}))
+    for batch, rewards in enumerate(rewards_by_batch):
+        attempts = []
+        for index, reward in enumerate(rewards):
+            report = {"gated": False, "context_overflow": reward < 0, "reward_by_rule": {"cell_rule": reward, "column_rule": reward / 2},
+                      "tables": {"a": {"status": "ok" if reward > 0 else "missing", "match": reward == 1}},
+                      "rebuild": {"status": "same"} if reward > 0 else None,
+                      "audit": {"transcript": {"commands": 10, "package_install": int(index == 0), "any": 0}}}
+            attempts.append({"index": index, "attempt_id": f"t_{batch}_{index}", "reward": reward, "turns": 30 + index,
+                             "stop_reason": "submit" if index % 2 else "max_turns", "submitted": bool(index % 2), "report": report})
+        trained = batch not in not_trained
+        (folder / f"batch_{batch:06d}").mkdir()
+        (folder / f"batch_{batch:06d}" / "batch.json").write_text(json.dumps({
+            "batch": batch, "status": "trained" if trained else "constant reward, not trained", "invalid_attempts": [0],
+            "cost_at_list_price": 2.0, "training_metrics": {"optim/entropy": 0.1} if trained else {}}))
+        (folder / f"batch_{batch:06d}" / "group_0.json").write_text(json.dumps({"group": 0, "attempts": attempts}))
+
+
+def test_analyze_run_applies_the_fixed_rule(tmp_path, capsys, monkeypatch):
+    ar = load("analyze_run")
+    assert ar.t_quantile(0.975, 29) == pytest.approx(2.045230, abs=1e-6)  # the published value
+    # the same rewards in every batch: slope 0, interval around 0
+    flat = [[0.0, 0.5, 1.0, 0.5]] * 12
+    _saved_run(tmp_path / "flat", flat)
+    result = ar.analyze(*ar.load(tmp_path / "flat"))
+    assert result["verdict"] == "no detectable change" and result["trained_rule"] == "cell_rule"
+    assert result["by_rule"]["cell_rule"]["primary"]["slope_per_batch"] == pytest.approx(0, abs=1e-12)
+    # rising by 0.05 a batch with the same spread inside each batch: the slope is exact and its interval is above 0
+    rising = [[0.05 * b + d for d in (-0.1, 0.0, 0.1, 0.0)] for b in range(12)]
+    rising[11] = [1.0, 1.0, 1.0, 1.0]
+    rising[0] = [-0.1, 0.0, 0.1, 0.0]
+    _saved_run(tmp_path / "rising", rising, not_trained=(11,))
+    record, attempts, batches = ar.load(tmp_path / "rising")
+    result = ar.analyze(record, attempts, batches)
+    primary = result["by_rule"]["cell_rule"]["primary"]
+    assert result["verdict"] == "improved" and primary["low"] > 0 and primary["batches"] == 12 and primary["attempts"] == 48
+    assert primary["degrees_of_freedom"] == 11 and 0.04 < primary["slope_per_batch"] < 0.07
+    # the other rule beside it: here it is half the reward, so half the slope, and it does not decide
+    assert result["by_rule"]["column_rule"]["primary"]["slope_per_batch"] == pytest.approx(primary["slope_per_batch"] / 2)
+    assert not result["by_rule"]["column_rule"]["trained_on"]
+    second = result["by_rule"]["cell_rule"]["secondary"]
+    assert second["first_batches"] == [0, 1, 2, 3, 4] and second["last_batches"] == [7, 8, 9, 10, 11]
+    assert second["difference"] == pytest.approx(second["last_mean"] - second["first_mean"]) and second["low"] > 0
+    # per batch and whole run
+    assert [b["trained"] for b in batches] == [True] * 11 + [False] and batches[11]["entropy"] is None
+    assert batches[11]["pass_rate"] == 1 and batches[0]["submitted"] == 2 and batches[0]["turns_to_submit"] == 32
+    assert result["rebuild"]["same"] == sum(r > 0 for row in rising for r in row) and result["rebuild"]["not run"] == 5
+    assert result["shortcut_log"]["transcript.package_install"] == {"total": 12, "attempts_above_0": 12}
+    assert result["zeros_count"]["exactly_0"] == {"all": 3, "first_10_batches": 3, "last_10_batches": 1}  # 12 batches: the two periods overlap
+    assert result["zeros_count"]["below_0"]["all"] == 2
+    assert [z["attempt"] for z in result["zeros"]] == ["t_0_0", "t_0_1", "t_0_3", "t_1_0", "t_2_0"]
+    # the command: verdict first, files saved, never inside the repository
+    monkeypatch.setattr("sys.argv", ["analyze_run.py", str(tmp_path / "rising")])
+    ar.main()
+    assert capsys.readouterr().out.startswith("VERDICT: improved. Slope +")
+    assert {p.name for p in (tmp_path / "rising" / "analysis").iterdir()} == {"analysis.json", "analysis.md", "plot.svg"}
+    monkeypatch.setattr("sys.argv", ["analyze_run.py", str(tmp_path / "rising"), "--out", str(SCRIPTS / "x")])
+    with pytest.raises(SystemExit, match="inside the repository"):
+        ar.main()
+    # a report that disagrees with the reward the batch record says was trained on is refused
+    group = tmp_path / "flat" / "batch_000000" / "group_0.json"
+    data = json.loads(group.read_text())
+    data["attempts"][0]["reward"] = 0.3
+    group.write_text(json.dumps(data))
+    with pytest.raises(SystemExit, match="trained on 0.3"):
+        ar.load(tmp_path / "flat")

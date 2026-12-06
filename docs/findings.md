@@ -679,3 +679,50 @@ on human_resources, 8 on wall_fasteners). The default stays the column rule.
   container and no area was left, and the resume loaded the state saved after the second batch.
 - The sensitivity table counted 51 attempts on Dec 4 morning and 50 in the evening: the morning run was also given
   the folder of the direct-load audit attempt (one full-mode report).
+
+### The 30-batch run on wall_fasteners, read with a rule fixed beforehand (2026-12-05)
+- Run: wall_fasteners in the offline container, 80 turns, 8 attempts per batch, cell rule, learning rate 3.75e-5,
+  30 batches, 240 valid attempts, 29 batches trained (one constant batch left out). The rule was fixed before the
+  run: slope of attempt reward on batch number, standard errors clustered by batch, "improved" if the 95% interval
+  is above 0 (`scripts/analyze_run.py`).
+- Saw: slope +0.0139 per batch, interval +0.0080 to +0.0198: improved. First five batches 0.445, last five 0.780.
+  The column rule gives the same picture (+0.0140, +0.0079 to +0.0201).
+- Saw where it came from: attempts at reward 0 or below fell from 17 in the first ten batches to 6 in the last ten,
+  almost all of it one mistake. 12 of 80 early attempts built both tables in the wrong schema (dbt joins the
+  profile's schema and a custom `+schema`), 2 of 80 late ones did. The other causes of a zero did not move (4 and 4).
+- Expected the run to save what is needed to score its tokens again. It did not: no token ids and no
+  log-probabilities are saved. Rebuilt them from the transcripts and the saved lengths; 96% to 98% of reply tokens
+  can be verified exact, the rest are tails of replies that came back changed.
+- Saw, scoring the first batch's tokens under the starting and the final weights: the same weights scored twice
+  agree on every token, and start to final the mean absolute change is 0.027 nats per token, carried by 6.6% of
+  the tokens. The tokens of that batch's best attempts became more likely and those of its failed attempts less
+  likely.
+- Saw, replaying one training step from two kept checkpoints: attempts with positive advantage lost less
+  log-probability than attempts with negative advantage at both, by a negligible margin at the earlier one
+  (+0.00001 nats per token) and a clear one at the later (+0.0011; correlation 0.80 across the 8 attempts).
+- Limits: one run, one task, scored on the task it trained on, no control run, no held-out task.
+
+### A control for the 30-batch run: base weights against final weights (2026-12-06)
+- Expected the first batch of the run to look like the earlier group from the base weights. Saw the opposite: that
+  group (Dec 4) scored 0.73 under the cell rule, like the last ten batches of the run (0.735), and batch 0 scored
+  0.34, like batches 1 to 4 (0.47). Same prompt, same task files, same limits. A mean of 8 attempts is that noisy
+  (standard deviation about 0.12 to 0.15), so a rising slope inside one run needed a control.
+- The control, with the rule fixed before any group ran: 4 groups of 8 from the base weights and 4 from the run's
+  final weights, alternating, wall_fasteners, 80 turns, no training (`scripts/run_group.py --model-path`). "Final
+  better than base" if the 95% bootstrap interval of the difference in mean reward is above 0.
+- Saw: base 0.454, final 0.697, difference +0.243, interval +0.068 to +0.417: final better than base. Column rule:
+  +0.247 (+0.070 to +0.421). With the Dec 4 group and batch 0 added to the base side: +0.215 (+0.052 to +0.372).
+  Passes 8 of 32 against 14 of 32. Attempts that ended with tables in the wrong schema: 5 against 0. Context
+  overflow: 2 against 0. Submitted: 10 against 22. Each of the four final groups scored above each base group.
+- Behaviour over the run, first ten batches against last ten: every place count of the shortcut log is 0 in both;
+  rebuild "differs" 2 against 0. Of the five "differs" in the run, two had copied dbt's output by hand out of the
+  wrong schema and three had changed a model file after their last dbt run. A scan of the SQL of all 372 credited
+  models, as dbt compiled it: none reads no source table; one typed a SKU-to-brand lookup into the model instead of
+  reading it from the catalog it joins, and nothing of ours flags that.
+- The passing attempts did not converge on one text: no two final models are more than 0.77 alike by tokens, and
+  mean similarity moved from 0.45 to 0.49.
+- Time, from saved timers: in the local container 71% of a batch is model sampling (3.5 seconds per step) and 2% is
+  the training step; on Snowflake the environment steps lead (4.9 seconds per step) and the rebuild check is 8 to
+  9%. The full-mode rollout saved no per-step timer.
+- Limits: one training run, one task, one seed; the control is on the training task. Nothing here is a held-out
+  result.

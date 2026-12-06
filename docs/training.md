@@ -126,6 +126,21 @@ model. `tests/test_train_launch.py` covers these settings.
 
 The record of a batch is written when the next batch begins and again at the end, also when the run fails.
 
+### Reading a finished run
+
+`python scripts/analyze_run.py <run folder>` reads the saved records (no Tinker call) and applies one rule, fixed
+before the run it was written for: the slope of attempt reward on batch number by least squares over all valid
+attempts, with the reward the run trained on and standard errors clustered by batch. The verdict is "improved" if
+the 95% interval of the slope is above 0, otherwise "no detectable change". Beside it: the last five batches against
+the first five with a bootstrap interval, both again under the other partial-credit rule, a per-batch table (mean
+reward under each rule, pass rate, turns to submit, the loop's entropy, cost, trained or not), the rebuild check's
+outcomes, the shortcut log's counts, every attempt at reward 0 or below, and a plot (SVG). It writes to
+`<run folder>/analysis` and refuses a folder inside the repository. A slope says the reward rose over the batches
+of one run on its training task. It is not a held-out evaluation and has no control run beside it.
+
+`python scripts/run_group.py --model-path <tinker:// sampler weights>` samples a group from saved weights, for
+example a run's `final_sampler_path`, with no training.
+
 ## Constant-reward groups
 
 If every attempt in a group gets the same reward, every advantage is 0 and training on the group changes no weight.

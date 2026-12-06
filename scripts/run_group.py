@@ -87,6 +87,9 @@ async def main() -> int:
     ap.add_argument("--agent-password-key", default=None,
                     help="shared only: name of a value in the environment or .env to use in place of the password in "
                          "the task's config.yaml (for accounts that refuse password logins)")
+    ap.add_argument("--model-path", default=None,
+                    help="sample from saved sampler weights (a tinker:// path, for example a run's "
+                         "final_sampler_path) in place of the base model. Nothing is trained")
     args = ap.parse_args()
     try:  # before anything is started or sampled, and for --dry-run too
         refuse_host_for_model(args.kind)
@@ -101,7 +104,9 @@ async def main() -> int:
                                  agent_password_key=args.agent_password_key)
     import tinker
     load_env_file()
-    sampler = tinker.ServiceClient().create_sampling_client(base_model=MODEL)
+    service = tinker.ServiceClient()
+    sampler = (service.create_sampling_client(model_path=args.model_path) if args.model_path
+               else service.create_sampling_client(base_model=MODEL))
     started = time.time()
     try:
         envs = await builder.make_envs()
@@ -116,6 +121,7 @@ async def main() -> int:
     cost = sum(u["dollars_at_list_price"] for u in usage)
     summary = {
         "task": args.task, "mode": args.mode, "model": MODEL, "group_size": args.group_size, "limits": limits.__dict__,
+        "sampled_from": args.model_path or "the base model, no adapter",
         "isolation": args.isolation if args.kind == "snowflake" else "not_applicable",
         "wall_clock_seconds": round(wall, 1), "setup_seconds": round(setup_seconds, 1),
         "graded": sum(r["status"] == "graded" for r in results), "invalid_or_failed": sum(r["status"] != "graded" for r in results),
