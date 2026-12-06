@@ -9,9 +9,10 @@ Each batch: one group of 8 attempts at the task with the current weights, each g
 within the group; one optimizer step on Tinker; new weights for the next batch. The loop is tinker-cookbook's
 rl.train.main, unchanged (elt_rlvr/train.py says what is ours).
 
-Decided settings (elt_rlvr.train.Run): human_resources, transform-only, isolation per_attempt, Qwen/Qwen3.6-35B-A3B
-with thinking off, group size 8, one group per batch, loss importance_sampling, LoRA rank 32, learning rate 1e-5,
-the cookbook's Adam. The turn cap and the number of batches are arguments.
+Decided settings (elt_rlvr.train.Run): human_resources, transform-only, isolation shared (the less isolated mode;
+--isolation per_attempt is the stricter one), Qwen/Qwen3.6-35B-A3B with thinking off, group size 8, one group per
+batch, loss importance_sampling, LoRA rank 32, learning rate 1e-5, the cookbook's Adam. The turn cap and the number
+of batches are arguments.
 
 An attempt that fails for a reason of ours (it cannot be started or graded, or its sampling call fails) is invalid:
 marked with the reason and left out of training. A batch trains with at least 4 valid attempts of 8, else it is
@@ -66,8 +67,8 @@ def main() -> int:
                     help="full: the attempt also loads the sources through Airbyte (Snowflake only). The attempts of a "
                          "full-mode group run one after another, because they share Airbyte")
     ap.add_argument("--isolation", default=d.isolation, choices=ISOLATION,
-                    help="Snowflake only. per_attempt (default here): a role and a token per attempt. shared: "
-                         "ELT-Bench's stock logins; attempts in a group can reach each other (docs/isolation.md)")
+                    help="Snowflake only. shared (default): ELT-Bench's stock logins; attempts in a group can reach "
+                         "each other. per_attempt: a role and a token per attempt (docs/isolation.md)")
     ap.add_argument("--agent-password-key", default=None, help="shared only: see docs/isolation.md")
     ap.add_argument("--group-size", type=int, default=d.group_size)
     ap.add_argument("--groups-per-batch", type=int, default=d.groups_per_batch)

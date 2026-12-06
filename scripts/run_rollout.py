@@ -76,8 +76,14 @@ async def main() -> int:
     ap.add_argument("--agent-password-key", default=None,
                     help="shared only: name of a value in the environment or .env to use in place of the password in "
                          "the task's config.yaml (for accounts that refuse password logins)")
+    ap.add_argument("--keep-loaded-database", action="store_true",
+                    help="--mode full only: if the load score is 1 and no gate fired, keep the attempt's database "
+                         "as ELT_KEPT_<attempt id> instead of dropping it, to make a transform-only template from "
+                         "(scripts/setup/make_snowflake_template.py <task> --from ELT_KEPT_<attempt id>)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    if args.keep_loaded_database and (args.mode != "full" or args.backend != "snowflake"):
+        ap.error("--keep-loaded-database belongs to --mode full on Snowflake: only there does the attempt load the sources")
     try:  # before anything is started or sampled, and for --dry-run too
         refuse_host_for_model(args.backend)
     except HostBackendRefused as e:
@@ -88,7 +94,8 @@ async def main() -> int:
     renderer = get_renderer(RENDERER, tokenizer)
     task, dest, sandbox = backend(args.backend, args.task, args.mode, args.runs, isolation=args.isolation,
                                   agent_password_key=args.agent_password_key)
-    attempt = Attempt(task, dest, sandbox, mode=args.mode, log=None if args.dry_run else args.runs / "run_log.jsonl")
+    attempt = Attempt(task, dest, sandbox, mode=args.mode, log=None if args.dry_run else args.runs / "run_log.jsonl",
+                      keep_loaded=args.keep_loaded_database)
     if not attempt.start():
         print("INVALID before the first turn:", attempt.report["invalid_reason"])
         return 2
@@ -124,6 +131,11 @@ async def main() -> int:
         print(json.dumps({k: report.get(k) for k in (
             "attempt_id", "status", "invalid_reason", "mode", "reward", "load", "transform", "gated", "gate", "stop_reason",
             "submitted", "turns", "built", "reply_errors", "context_overflow", "flags", "seconds")}, indent=1, default=str))
+        if args.keep_loaded_database:
+            kept = report.get("kept_database")
+            print(f"kept database: {kept}\nmake the template from it: python scripts/setup/make_snowflake_template.py "
+                  f"{args.task} --from {kept}" if kept else
+                  "kept database: none (the load score was not 1, a gate fired, or it could not be kept)")
         print(json.dumps({k: v for k, v in usage.items() if k != "per_turn"}, indent=1))
         print("turn  context  cached  reply  tool_output")
         for n, t in enumerate(usage["per_turn"], 1):

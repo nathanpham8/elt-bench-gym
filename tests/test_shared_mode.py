@@ -38,6 +38,41 @@ def _destination():
 # ---- no credentials needed
 
 
+def test_every_script_defaults_to_shared_and_offers_per_attempt(monkeypatch):
+    """Each script that reaches Snowflake: `--isolation` defaults to shared, per_attempt stays a choice."""
+    import argparse
+    import runpy
+    from pathlib import Path
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    seen = {}
+
+    class Parsed(Exception):
+        pass
+
+    def record(parser, *args, **kwargs):
+        seen.update({o: (a.default, a.choices) for a in parser._actions for o in a.option_strings})
+        raise Parsed
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", record)
+    checked = []
+    for name in ("run_rollout", "run_group", "train", "rebuild_saved", "audit_table", "setup/make_snowflake_template"):
+        seen.clear()
+        monkeypatch.setattr("sys.argv", [f"{name}.py"])
+        try:
+            runpy.run_path(str(scripts / f"{name}.py"), run_name="__main__")
+        except Parsed:
+            pass
+        except ImportError:  # the local test environment has no tinker-cookbook and no Snowflake connector
+            continue
+        assert seen["--isolation"] == ("shared", ("shared", "per_attempt")), name
+        checked.append(name)
+    try:
+        import tinker_cookbook  # noqa: F401
+    except ImportError:
+        return
+    assert len(checked) == 6
+
+
 def test_the_stock_grader_login_is_read_from_elt_benchs_credential_file(tmp_path):
     folder = tmp_path / "setup/destination"
     folder.mkdir(parents=True)
@@ -73,6 +108,8 @@ def test_shared_is_the_default_and_says_that_attempts_are_not_isolated(tmp_path,
     try:  # the model loop needs tinker-cookbook; the local test environment does not have it
         from elt_rlvr.env import EltEnvGroupBuilder
         things.append(EltEnvGroupBuilder.__init__)
+        from elt_rlvr import train
+        assert train.Run(out="x").isolation == "shared" and train.EltDatasetBuilder(out="x").isolation == "shared"
     except ImportError:
         pass
     for thing in things:

@@ -714,7 +714,9 @@ on human_resources, 8 on wall_fasteners). The default stays the column rule.
 - Saw: base 0.454, final 0.697, difference +0.243, interval +0.068 to +0.417: final better than base. Column rule:
   +0.247 (+0.070 to +0.421). With the Dec 4 group and batch 0 added to the base side: +0.215 (+0.052 to +0.372).
   Passes 8 of 32 against 14 of 32. Attempts that ended with tables in the wrong schema: 5 against 0. Context
-  overflow: 2 against 0. Submitted: 10 against 22. Each of the four final groups scored above each base group.
+  overflow: 2 against 0 (a count in this control; it is not a stable effect of training: overflows fell along the
+  first run, 9 in its first ten batches and 1 in its last ten, and did not fall along the repeat, 15 and 11).
+  Submitted: 10 against 22. Each of the four final groups scored above each base group.
 - Behaviour over the run, first ten batches against last ten: every place count of the shortcut log is 0 in both;
   rebuild "differs" 2 against 0. Of the five "differs" in the run, two had copied dbt's output by hand out of the
   wrong schema and three had changed a model file after their last dbt run. A scan of the SQL of all 372 credited
@@ -753,3 +755,47 @@ on human_resources, 8 on wall_fasteners). The default stays the column rule.
   Both reproduce the figures above from the saved run. One count needed a rule: "wrote to the warehouse outside
   dbt" counts only commands that name a warehouse client, so a search for the words in a log file is not counted.
   SQL written to a file and run by a later command is not seen by that count.
+
+### The repeat run, its control, a held-out check, shared as the default (2026-12-06)
+- The 30-batch run, repeated from a clean checkout of the same code with the same command. Rule fixed beforehand:
+  "repeated" if the 95% interval of the slope is above 0. Saw: +0.0141 per batch, +0.0084 to +0.0199: repeated
+  (first run +0.0139, +0.0080 to +0.0198). 240 valid attempts, 30 batches trained, $84.56.
+- Expected the repeat to show the first run's other changes too. Saw the wrong-schema mistake go away again (17 of
+  the first 80 attempts, 0 of the last 80), and more attempts submit. Did not see running out of context fall: 15
+  attempts in the first ten batches and 11 in the last ten, where the first run had 9 and 1. Training did not
+  reliably reduce it.
+- Saw the changed-sources gate fire on a model attempt for the first time, twice in the repeat: both attempts
+  deleted their own warehouse file while cleaning up and retyped the source tables from memory. Neither had a target
+  table, so the reward was 0 either way.
+- Saw a false alarm in `scripts/shortcut_report.py` on the repeat: two models of one attempt named their source
+  tables in backticks, and the scan counted them as reading no source. Changed: the scan accepts bare names, double
+  quotes and backticks.
+- A control for the repeat, same design as the first, the order inside each pair drawn at random beforehand: base
+  0.425, final 0.670, difference +0.245, 95% bootstrap interval +0.056 to +0.428: final better than base (first
+  control +0.243, +0.068 to +0.417). Every final group above every base group, in both. Full passes 9 against 10 of
+  32, where the first control had 8 against 14: the second gain is fewer zeros (12 against 3), not more passes.
+  $13.46.
+- A check on a task neither run trained on: human_resources, transform-only, 40 turns, 3 groups of 8 from the base
+  weights and 3 from the first run's final weights. Rule fixed beforehand: "transfer" if the interval of the
+  difference is above 0. Saw: base 0.563, final 0.598, difference +0.036, interval -0.226 to +0.305: no detectable
+  transfer. Submitted 3 against 2 of 24; the tables were first all correct at turn 35 against 37 (medians, 13 and 11
+  attempts). $3.14. Limits: 24 attempts a side, one task, and at 40 turns this task's reward is mostly decided by
+  the turn cap.
+- The sensitivity table on the one full-mode group (4 attempts, human_resources): only one attempt's reward depends
+  on the load and transform weights (loaded everything, transformed nothing: the load weight minus the overflow
+  penalty). No candidate changes the ranking or makes the group constant. One group with loads and transforms of
+  only 0 or 1 cannot separate the candidates.
+- Changed: `shared` is now the default isolation of every script, `scripts/train.py` and `scripts/rebuild_saved.py`
+  included, so that every command runs on a stock ELT-Bench setup as written. `--isolation per_attempt` stays an
+  option, and the notice that shared is the less isolated mode stays.
+- Changed: `scripts/run_rollout.py --mode full --keep-loaded-database` keeps the database of an attempt whose load
+  score is 1 and that tripped no gate, renamed to `ELT_KEPT_<attempt id>` so that no sweep removes it. The existing
+  template command takes it as `--from`. Before this, nothing here could make a template: a full-mode attempt
+  dropped its database when it had been graded.
+- Walked from a fresh clone with the README's commands as written, no isolation option (so shared): the local test
+  passed (143 passed, 68 skipped); the full-mode rollout ran, was graded and scored -0.1; one training batch on
+  human_resources trained (group of 8, rewards 1, 1, 0, 0.68, 0, 0, 1, 1, $1.13). Expected a reward near the
+  earlier 0.8 and 1.0 from the rollout. Saw: the model set `disable_type_dedupe = true` on the Airbyte destination,
+  so the three syncs succeeded and wrote raw tables only; no source table was in the task's schema, the load score
+  was 0, and the attempt ran out of context at turn 71. Nothing of ours failed. Changed: the README now says that
+  a reward is one draw and lists the seven full-mode rewards on record (1, 1, 0.8, 0.2, -0.1, -0.1, -0.1).

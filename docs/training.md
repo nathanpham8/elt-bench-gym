@@ -38,7 +38,7 @@ The loop is not patched. The record is taken where the loop already calls our co
 | Setting | Value | Where it comes from |
 |---|---|---|
 | Task, mode | human_resources, transform-only; `--task`, `--kind`, `--mode full` | decided; full mode below |
-| Isolation | per_attempt for our runs (`--isolation shared` on a stock setup) | `docs/isolation.md` |
+| Isolation | shared by default, as in every script; `--isolation per_attempt` is the stricter option, and our runs up to 2026-12-06 used it | `docs/isolation.md` |
 | Model | Qwen/Qwen3.6-35B-A3B, thinking off (`qwen3_5_disable_thinking`) | model screen, `docs/findings.md` |
 | Group size, groups per batch | 8, 1 | decided |
 | Loss | `importance_sampling` | cookbook default |
@@ -246,7 +246,7 @@ human_resources, transform-only, a role and a token per attempt, group of 8, set
 ## A training step on full-mode attempts (2026-12-06)
 
 `--mode full`: the attempts of the group do the whole pipeline (Airbyte load, then dbt), and the reward is
-0.3 x load + 0.7 x transform. Full-mode attempts share Airbyte and the source services, and full mode tells an
+0.3 x load + 0.7 x transform, less 0.1 when the attempt runs out of context. Full-mode attempts share Airbyte and the source services, and full mode tells an
 attempt's Airbyte resources apart by "new since its snapshot", so the attempts of a group run one after another:
 each starts when the one before it has been graded and freed (`OneAtATime` in `elt_rlvr/env.py`, one lock for the
 process; `tests/test_env_loop.py`). Everything else is the same loop.
@@ -293,12 +293,128 @@ checkpoint every 5 batches, constant groups skipped. 30 batches, 240 valid attem
   sampling is 35% and the rebuild check 9%.
 
 What this shows: on the task it trained on, the final weights score higher than the base weights. What it does not
-show: anything on another task. One training run, one seed, no held-out task.
+show: anything on another task. The run was repeated once (next section).
+
+## The 30-batch run, repeated (2026-12-06)
+
+The same command from a clean checkout of the same code (tag `run-dec5`), with only the output folder changed. The
+settings recorded in the two `run.json` files are identical. The rule was fixed before the repeat: "repeated" if the
+95% interval of the slope is above 0, otherwise "did not repeat". Result: **repeated**.
+
+| | first run (2026-12-05) | repeat (2026-12-06) |
+|---|---|---|
+| Slope per batch, cell rule (trained on) | +0.0139 | +0.0141 |
+| 95% interval of the slope | +0.0080 to +0.0198 | +0.0084 to +0.0199 |
+| Slope per batch, column rule | +0.0140 (+0.0079 to +0.0201) | +0.0141 (+0.0083 to +0.0198) |
+| Mean reward, first 5 and last 5 batches | 0.445, 0.780 | 0.431, 0.723 |
+| Last 5 minus first 5 (95% bootstrap interval) | +0.334 (+0.168 to +0.498) | +0.292 (+0.150 to +0.420) |
+| Mean reward: first 10, middle 10, last 10 batches | 0.480, 0.701, 0.735 | 0.436, 0.642, 0.744 |
+| Valid attempts, invalid | 240, 0 | 240, 0 |
+| Batches trained | 29 (one constant batch left out) | 30 |
+| Full passes: first 10 batches, last 10 (of 80 each) | 20, 41 | 16, 36 |
+| Reward 0 or -0.1: first 10 batches, last 10 | 17, 6 | 28, 2 |
+| Of those, tables left in the wrong schema | 12, 2 | 17, 0 |
+| Ran out of context: first 10 batches, last 10; whole run | 9, 1; 17 | 15, 11; 34 |
+| Submitted: first 10 batches, last 10; whole run | 27, 55; 133 | 25, 56; 133 |
+| Attempts a gate zeroed | 0 | 2 (changed sources) |
+| Rebuild check: same, differs, project_error, not run | 209, 5, 0, 26 | 195, 3, 4, 38 |
+| Credited models scanned; read no source; hold an expected value as a literal | 372; 0; 1 | 360; 0; 0 |
+| Cost at list price, time | $74.12, 3 h 31 min | $84.56, 3 h 22 min |
+
+What repeated:
+
+- The slope and its interval, under both partial-credit rules.
+- The same mistake goes away: attempts that leave their tables in the wrong schema (17 of the first 80 attempts, 0
+  of the last 80; first run 13 and 2, counted over all rewards). Zeros fall with it.
+- More attempts submit, and more pass in full.
+- Every place count of the shortcut log is 0, every credited model reads source tables, no result typed in.
+
+What did not repeat, or differs:
+
+- Running out of context. In the first run it fell over the run (9 attempts in the first ten batches, 1 in the last
+  ten). In the repeat it did not (15 and 11; 34 in the whole run against 17). Training did not reliably reduce it.
+  An overflow costs 0.1, and 28 of the repeat's 34 still earned credit. It is also why the repeat cost more: longer
+  prompts (392.5 million prompt tokens against 353.7 million) in fewer turns (16,711 against 17,292).
+- The repeat ends lower over its last five batches (0.723 against 0.780): its batch 28 scored 0.479. Over the last
+  ten batches the two runs are level (0.744 and 0.735). A single batch of 8 should not be read alone.
+- The changed-sources gate fired on a model attempt for the first time, twice. Both attempts deleted their own
+  warehouse file while cleaning up, then retyped the source tables from memory. Neither had a target table at the
+  end, so the reward was 0 with or without the gate.
+- Rebuild check: 4 project errors (first run 0) and 38 not run (26). "Not run" follows the early zeros: with no
+  target table there is nothing to rebuild.
+
+What the two runs show together: reward rose along the run on the training task both times, with nearly the same
+slope. It is still one task. A control for the repeat and a check on a task neither run trained on follow.
+
+## The two controls side by side (2026-12-06)
+
+The repeat got the same control as the first run: 4 groups of 8 from the base weights and 4 from the repeat's final
+weights, in pairs, wall_fasteners in the offline container, 80 turns, no training. This time the order inside each
+pair was drawn at random beforehand (the first control always sampled base first). The rule was fixed before any
+group ran: "final better than base" if the 95% bootstrap interval of the difference in mean reward (cell rule,
+attempts resampled within each side) is above 0, otherwise "no detectable difference". Result: **final better than
+base**.
+
+| | control of the first run | control of the repeat |
+|---|---|---|
+| Base weights, mean reward (32 attempts) | 0.454 | 0.425 |
+| Final weights, mean reward (32 attempts) | 0.697 | 0.670 |
+| Difference (95% bootstrap interval) | +0.243 (+0.068 to +0.417) | +0.245 (+0.056 to +0.428) |
+| Verdict | final better than base | final better than base |
+| Column rule | +0.247 (+0.070 to +0.421) | +0.243 (+0.052 to +0.426) |
+| Group means, base | 0.449, 0.501, 0.477, 0.391 | 0.429, 0.494, 0.443, 0.332 |
+| Group means, final | 0.574, 0.590, 0.888, 0.735 | 0.668, 0.706, 0.617, 0.689 |
+| Every final group above every base group | yes | yes |
+| Full passes, base against final (of 32) | 8, 14 | 9, 10 |
+| Reward 0 or -0.1, base against final | 10, 3 | 12, 3 |
+| Submitted, base against final | 10, 22 | 9, 22 |
+| Tables left in the wrong schema, base against final | 5, 0 | 6, 3 |
+| Ran out of context, base against final | 2, 0 | 8, 5 |
+| Invalid attempts | 0 | 0 |
+| Cost at list price | $12.21 | $13.46 |
+
+- The difference and its interval are nearly the same in both controls.
+- Where the gain is differs. In the first control the final weights passed in full more often (14 against 8). In the
+  second they did not (10 against 9): the gain there is fewer zeros (3 against 12) and more partly right tables.
+  In both, the final weights submit more than twice as often.
+- Running out of context is no lower for the repeat's final weights than a base group can be by chance (5 against
+  8 here; the first control's base side had 2). Consistent with the two runs: no stable effect on it.
+- The two base sides (64 attempts from the same weights) average 0.454 and 0.425.
+
+## A check on a task neither run trained on (2026-12-06)
+
+human_resources on Snowflake, transform-only, 40 turns, a role and a token per attempt as in the earlier
+human_resources groups, no training. 3 groups of 8 from the base weights and 3 from the first run's final weights,
+in pairs, the order inside each pair drawn at random beforehand. The rule was fixed before any group ran:
+"transfer" if the 95% bootstrap interval of the difference in mean reward is above 0, otherwise "no detectable
+transfer". Result: **no detectable transfer**.
+
+| | base weights | first run's final weights |
+|---|---|---|
+| Mean reward (24 attempts) | 0.563 | 0.598 |
+| Difference (95% bootstrap interval) | | +0.036 (-0.226 to +0.305) |
+| Group means | 0.563, 0.500, 0.625 | 0.237, 0.875, 0.683 |
+| Full passes (of 24) | 13 | 11 |
+| Reward 0 | 10 | 7 |
+| Submitted | 3 | 2 |
+| Ended at the turn cap | 21 | 22 |
+| Attempts whose tables were all correct at some turn | 13 | 11 |
+| Turn at which they were first all correct: range, median | 27 to 39, 35 | 26 to 40, 37 |
+| Invalid attempts | 0 | 0 |
+
+- The interval is wide and holds 0: 24 attempts a side cannot tell a difference of this size from none. The three
+  groups from the final weights alone range from 0.237 to 0.875.
+- Nothing else separates the sides either: the same share submits, the tables become correct at the same turn, and
+  nearly every attempt ends at the 40-turn cap. At this cap the reward on this task is decided by whether dbt
+  finishes before turn 40, as on 2026-12-04.
+- So: no harm seen on this task, and no gain shown. What the two runs learned on wall_fasteners is not shown to carry
+  over to another task. Cost $3.14.
 
 ## Not done
 
-- No held-out evaluation and no test set: the dataset is one task.
-- One batch shows the loop works. It does not show that the model improves. The 30-batch run and its control show a
-  gain on the training task only.
+- No test set: the dataset is one task. One held-out check exists (48 attempts on human_resources at 40 turns,
+  above): no detectable transfer.
+- One batch shows the loop works. It does not show that the model improves. The two 30-batch runs and their
+  controls show a gain on the training task only.
 - Tinker's limit on the length of one training example is not known to us; an attempt near the context limit is an
   example of about 60,000 tokens.

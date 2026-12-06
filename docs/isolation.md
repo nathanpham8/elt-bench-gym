@@ -1,9 +1,10 @@
 # Isolation: shared or per_attempt
 
 One setting decides how attempts are kept apart in Snowflake. It is `isolation`, on `SnowflakeDestination`,
-`backend(...)`, `EltEnvGroupBuilder` and both run scripts (`--isolation`). The default is `shared`, except in
-`scripts/train.py` and `scripts/rebuild_saved.py`, where it is `per_attempt` (what our own runs used). Every report
-records which mode it ran in (`"isolation"`).
+`backend(...)`, `EltEnvGroupBuilder`, the training settings and every script that reaches Snowflake (`--isolation`).
+The default is `shared` everywhere, `scripts/train.py` and `scripts/rebuild_saved.py` included (until 2026-12-06
+those two defaulted to `per_attempt`, which is what our own runs used). Shared is the less isolated mode, and the
+first use in a process prints a notice that says so. Every report records which mode it ran in (`"isolation"`).
 
 | | shared (default) | per_attempt |
 |---|---|---|
@@ -58,6 +59,8 @@ What that means for results:
 
 Use shared mode to reproduce a result on a stock setup, one group at a time. Use per_attempt for training runs,
 where attempts run in parallel and a model that learns to read a neighbour's tables would be rewarded for it.
+The training command defaults to shared like every other script, so a training run that should be isolated names
+`--isolation per_attempt`.
 
 ### An account that refuses password logins
 
@@ -81,7 +84,16 @@ kind of database its own `--source_database` option takes):
 python scripts/setup/make_snowflake_template.py human_resources --from <database>
 ```
 
-It runs with the stock grader login. Full mode needs no template.
+It runs with the stock grader login. Full mode needs no template, and a full-mode attempt can supply the database:
+
+```bash
+python scripts/run_rollout.py --task human_resources --mode full --max-turns 100 --keep-loaded-database
+python scripts/setup/make_snowflake_template.py human_resources --from ELT_KEPT_<attempt id>
+```
+
+With `--keep-loaded-database` an attempt whose load score is 1 and that tripped no gate is not dropped: its database
+is renamed to `ELT_KEPT_<attempt id>` (in per_attempt mode its token and role still go). The reward is not changed
+by the option. No sweep removes a kept database; drop it by hand when the template exists.
 
 ## per_attempt: a role and a token per attempt
 

@@ -26,6 +26,7 @@ import re
 import time
 import importlib.util
 import json
+import logging
 import os
 import tempfile
 from contextlib import contextmanager
@@ -41,6 +42,8 @@ from elt_rlvr.audit import QUERY_HISTORY
 from elt_rlvr.destinations.base import ID, Area, AttemptFault, Destination, DestinationDown
 from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION
 from elt_rlvr.tasks import REPO, Task, TaskError, elt_bench_dir
+
+logger = logging.getLogger(__name__)
 
 SHARED_NOTICE = ("NOTICE: isolation=shared. Attempts use ELT-Bench's stock Snowflake logins. Each attempt gets its own "
                  "database, but all attempts share one agent login, so attempts are NOT isolated from each other: one "
@@ -624,3 +627,33 @@ class SnowflakeDestination(Destination):
             d.pop(area.attempt_id, None)
         if problems:
             raise DestinationDown(f"drop {area.attempt_id} incomplete: {problems}")
+
+    @staticmethod
+    def kept(area: Area) -> str:
+        """The name an attempt's database is kept under: outside ATTEMPT_*, so no sweep removes it."""
+        return f"ELT_KEPT_{area.attempt_id}".upper()
+
+    def keep(self, area: Area) -> str:
+        """Everything `drop` does, except that the database is renamed to ELT_KEPT_<attempt id> and stays. Token, role
+        grant and role go (shared mode made none). The kept database is what scripts/setup/make_snowflake_template.py
+        takes as --from. Dropping it later is by hand. Raises DestinationDown if it could not be kept; the caller
+        then drops."""
+        if not ID.match(area.attempt_id):
+            raise ValueError(f"refusing to keep {area.attempt_id!r}")
+        db, _, role, _ = self.names(area)
+        kept = self.kept(area)
+        with self._grader() as con:
+            cur = con.cursor()
+            self._revoke(cur, area)
+            try:
+                cur.execute(f"alter database {ident(db)} rename to {ident(kept)}")
+            except Exception as e:  # noqa: BLE001
+                raise DestinationDown(f"keep {area.attempt_id}: {str(e).splitlines()[0][:200]}") from e
+            if self.isolation == "per_attempt":
+                try:  # what the role owned passes to the grader's role
+                    cur.execute(f"drop role if exists {ident(role)}")
+                except Exception as e:  # noqa: BLE001: the database is kept; a later sweep removes the role
+                    logger.warning("keep %s: its role could not be dropped: %s", area.attempt_id, str(e).splitlines()[0][:200])
+        for d in (self._baseline, self._started, self._agents, self._tokens):
+            d.pop(area.attempt_id, None)
+        return kept

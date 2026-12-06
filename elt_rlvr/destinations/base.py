@@ -99,3 +99,8 @@ class Destination(ABC):
     @abstractmethod
     def drop(self, area: Area) -> None:
         """Delete the area. Reports stay."""
+
+    def keep(self, area: Area) -> str:
+        """Free the area like `drop`, except that its data stays under a name no sweep removes. Returns that name.
+        Only a destination with a full mode has a use for it (a loaded database to build a template from)."""
+        raise NotImplementedError(f"{self.name} cannot keep an attempt's area")

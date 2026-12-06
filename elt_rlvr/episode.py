@@ -110,8 +110,12 @@ def find_project(workspace: Path) -> str | None:
 
 class Attempt:
     def __init__(self, task: Task, dest: Destination, sandbox, *, mode: str = "transform_only",
-                 settings: RewardSettings = DEFAULT, rebuild: bool = True, log: Path | None = None):
+                 settings: RewardSettings = DEFAULT, rebuild: bool = True, log: Path | None = None,
+                 keep_loaded: bool = False):
         self.task, self.dest, self.sandbox, self.mode = task, dest, sandbox, mode
+        # full mode: an attempt that loaded every source table identically and tripped no gate leaves its database
+        # behind under another name (dest.keep), to build a transform-only template from. Never changes the reward.
+        self.keep_loaded = keep_loaded
         self.full = None
         if mode == "full":
             from elt_rlvr.full import FullMode
@@ -179,9 +183,15 @@ class Attempt:
         self._free()
         self._invalid(reason)
 
-    def _free(self) -> list[str]:
+    def _keeps(self, report: dict) -> bool:
+        """Whether this graded attempt's database is kept: asked for, full mode, every source table loaded
+        identically by Airbyte (load score 1) and no gate fired."""
+        return bool(self.keep_loaded and self.full is not None and report.get("load") == 1 and not report.get("gated"))
+
+    def _free(self, keep: dict | None = None) -> list[str]:
         """Stop the sandbox, remove the attempt's Airbyte resources and source login, drop its area. Each step runs
-        even if another fails. Returns what could not be freed."""
+        even if another fails. Returns what could not be freed. With `keep` (a report to write the name into) the
+        area is kept under another name instead of dropped; if that fails it is dropped and the report says why."""
         left = []
         try:
             self.sandbox.stop(self.area)
@@ -192,6 +202,13 @@ class Attempt:
                 left += [f"full mode: {x}" for x in self.full.cleanup(self.area)]
             except Exception as e:  # noqa: BLE001
                 left.append(f"full mode: {e}")
+        if keep is not None:
+            try:
+                keep["kept_database"] = self.dest.keep(self.area)
+                return left
+            except Exception as e:  # noqa: BLE001: keeping is extra; the area must still be freed
+                keep["kept_database"] = None
+                keep["flags"].append(f"the loaded database could not be kept: {type(e).__name__}: {e}")
         try:
             self.dest.drop(self.area)
         except Exception as e:  # noqa: BLE001
@@ -280,7 +297,7 @@ class Attempt:
         if self.full is not None:
             report["built"]["first_succeeded_sync_turn"] = self.first_succeeded_sync_turn if tracked else None
         report["seconds"] = {k: round(v, 3) for k, v in self.times.items()}
-        left = self._free()
+        left = self._free(keep=report if self._keeps(report) else None)
         if left:
             report["flags"].append(f"cleanup incomplete: {left}")
         self.report = _save(report, self.settings, self.log, area.run_dir)
@@ -327,8 +344,10 @@ class Attempt:
 
 
 def run_attempt(task: Task, dest: Destination, sandbox, act: Act, *, mode: str = "transform_only",
-                settings: RewardSettings = DEFAULT, rebuild: bool = True, log: Path | None = None) -> dict:
-    attempt = Attempt(task, dest, sandbox, mode=mode, settings=settings, rebuild=rebuild, log=log)
+                settings: RewardSettings = DEFAULT, rebuild: bool = True, log: Path | None = None,
+                keep_loaded: bool = False) -> dict:
+    attempt = Attempt(task, dest, sandbox, mode=mode, settings=settings, rebuild=rebuild, log=log,
+                      keep_loaded=keep_loaded)
     if not attempt.start():
         return attempt.report
     try:

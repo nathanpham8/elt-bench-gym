@@ -35,7 +35,7 @@ from elt_rlvr.backends import backend  # noqa: E402
 from elt_rlvr.episode import REBUILD_OUTCOMES, _rebuild, find_project  # noqa: E402
 from elt_rlvr.grader import Grader  # noqa: E402
 from elt_rlvr.reward import gated, transform_score  # noqa: E402
-from elt_rlvr.settings import DEFAULT, ISOLATION  # noqa: E402
+from elt_rlvr.settings import DEFAULT, DEFAULT_ISOLATION, ISOLATION  # noqa: E402
 
 MARK = "<redacted>"  # stands for the attempt's own password or token in a kept transcript
 SECRET_MARK = re.compile(r"<redacted:[^>]*(?:password|token|pat)[^>]*>", re.I)
@@ -135,8 +135,10 @@ def main() -> None:
     parser.add_argument("folders", nargs="+", type=Path, help="folders searched for saved model attempts")
     parser.add_argument("--out", type=Path, required=True, help="where the check's areas and the result go (outside git)")
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--isolation", choices=ISOLATION, default="per_attempt")
-    parser.add_argument("--agent-password-key", default=None)
+    parser.add_argument("--isolation", choices=ISOLATION, default=DEFAULT_ISOLATION,
+                        help="Snowflake only. shared (default): ELT-Bench's stock logins, the less isolated mode. "
+                             "per_attempt: a role and a token per check (docs/isolation.md)")
+    parser.add_argument("--agent-password-key", default=None, help="shared only: see docs/isolation.md")
     parser.add_argument("--only", default=None, help="only attempts whose folder name contains this")
     args = parser.parse_args()
     out = args.out.expanduser().resolve()

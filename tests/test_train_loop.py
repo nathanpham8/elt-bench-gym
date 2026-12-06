@@ -310,7 +310,7 @@ def test_one_training_batch_on_the_official_task_without_tinker(tinker_stand_in,
 
     state = tinker_stand_in(script)
     out = tmp_path / "run"
-    (record,) = asyncio.run(train.train(train.Run(out=str(out), group_size=2, batches=1)))
+    (record,) = asyncio.run(train.train(train.Run(out=str(out), group_size=2, batches=1, isolation="per_attempt")))
     group = record["groups"][0]
     assert (group["task"], group["mode"], group["isolation"]) == ("human_resources", "transform_only", "per_attempt")
     assert record["status"] == "trained" and record["rewards"] == [[1.0, 0.0]] and record["advantages"] == [[0.5, -0.5]]

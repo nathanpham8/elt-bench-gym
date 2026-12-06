@@ -56,7 +56,7 @@ from tinker_cookbook.utils.misc_utils import all_same
 from elt_rlvr import redact
 from elt_rlvr.backends import refuse_host_for_model
 from elt_rlvr.env import MODEL, RENDERER, EltEnvGroupBuilder, InvalidAttempt, Limits
-from elt_rlvr.settings import ISOLATION, PRICE, RewardSettings
+from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION, PRICE, RewardSettings
 from elt_rlvr.tasks import REPO
 
 logger = logging.getLogger(__name__)
@@ -74,7 +74,7 @@ class Run:
     task: str = "human_resources"
     mode: str = "transform_only"
     kind: str = "snowflake"
-    isolation: str = "per_attempt"  # our own runs; "shared" works on a stock ELT-Bench setup (docs/isolation.md)
+    isolation: str = DEFAULT_ISOLATION  # "shared": a stock ELT-Bench setup; "per_attempt" is stricter (docs/isolation.md)
     agent_password_key: str | None = None
     group_size: int = 8
     groups_per_batch: int = 1
@@ -384,7 +384,7 @@ class EltDatasetBuilder(types.RLDatasetBuilder):
     task: str = "human_resources"
     mode: str = "transform_only"
     kind: str = "snowflake"
-    isolation: str = "per_attempt"
+    isolation: str = DEFAULT_ISOLATION
     agent_password_key: str | None = None
     group_size: int = 8
     groups_per_batch: int = 1

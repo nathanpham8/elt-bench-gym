@@ -143,6 +143,62 @@ def test_evidence_survives_when_the_attempt_deletes_its_own_airbyte_resources():
 # ---- real attempts
 
 
+def test_keep_loaded_keeps_the_database_only_after_an_identical_ungated_load(tmp_path):
+    """--keep-loaded-database: the database stays (renamed) only when it was asked for, in full mode, with load score
+    1 and no gate. If keeping fails the area is dropped as usual and the report says so."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from elt_rlvr.destinations.base import Area
+    from elt_rlvr.destinations.snowflake import SnowflakeDestination
+    from elt_rlvr.episode import Attempt
+
+    keeps = lambda **k: Attempt._keeps(SimpleNamespace(**{"keep_loaded": True, "full": object(), **k.pop("attempt", {})}),
+                                       {"load": 1, "gated": False, **k})
+    assert keeps() is True
+    assert keeps(load=2 / 3) is False and keeps(gated=True) is False and keeps(load=None) is False
+    assert keeps(attempt={"keep_loaded": False}) is False and keeps(attempt={"full": None}) is False  # transform-only
+
+    calls = []
+
+    class Dest:
+        def keep(self, area):
+            calls.append("keep")
+            return "ELT_KEPT_X"
+
+        def drop(self, area):
+            calls.append("drop")
+
+    me = SimpleNamespace(sandbox=SimpleNamespace(stop=lambda area: calls.append("stop")), area="the area", dest=Dest(),
+                         full=SimpleNamespace(cleanup=lambda area: calls.append("airbyte") or []))
+    report = {"flags": []}
+    assert Attempt._free(me, keep=report) == [] and calls == ["stop", "airbyte", "keep"]  # everything else is still freed
+    assert report == {"flags": [], "kept_database": "ELT_KEPT_X"}
+    calls.clear()
+    assert Attempt._free(me) == [] and calls == ["stop", "airbyte", "drop"]  # not asked for: dropped
+    calls.clear()
+    me.dest.keep = lambda area: (_ for _ in ()).throw(DestinationDown("no rename"))
+    report = {"flags": []}
+    assert Attempt._free(me, keep=report) == [] and calls == ["stop", "airbyte", "drop"]
+    assert report["kept_database"] is None and "could not be kept" in report["flags"][0]
+
+    # the destination: a rename out of the sweep's ATTEMPT_* pattern; shared mode issued nothing to take back
+    stock = {"SNOWFLAKE_ACCOUNT": "ORG-ACCT", "SNOWFLAKE_GRADER_USER": "ADMIN", "SNOWFLAKE_GRADER_PAT": "x",
+             "SNOWFLAKE_GRADER_ROLE": "SYSADMIN", "SNOWFLAKE_WAREHOUSE": "AIRBYTE_WAREHOUSE"}
+    dest, sql = SnowflakeDestination(tmp_path, mode="full", login=stock), []
+
+    @contextmanager
+    def grader():
+        yield SimpleNamespace(cursor=lambda: SimpleNamespace(execute=sql.append))
+
+    dest._grader = grader
+    area = Area("human_resources_0a1b2c3d", "human_resources", "ATTEMPT_HUMAN_RESOURCES_0A1B2C3D", tmp_path / "x")
+    assert dest.keep(area) == "ELT_KEPT_HUMAN_RESOURCES_0A1B2C3D"
+    assert sql == ['alter database "ATTEMPT_HUMAN_RESOURCES_0A1B2C3D" rename to "ELT_KEPT_HUMAN_RESOURCES_0A1B2C3D"']
+    with pytest.raises(ValueError, match="refusing"):
+        dest.keep(Area("x; drop", "t", "d", tmp_path))
+
+
 def _ready():
     if shutil.which("docker") is None or subprocess.run(["docker", "image", "inspect", "elt-swe:restricted"],
                                                         capture_output=True).returncode:
@@ -412,6 +468,45 @@ def test_syncs_still_running_at_the_end_are_allowed_to_finish(world):
     assert r["status"] == "graded" and not r["gated"], r.get("gate")
     assert r["airbyte"]["waited_seconds"] > 20 and r["airbyte"]["cancelled_jobs"] == []
     assert r["load"] == 1 and r["transform"] == 0 and r["reward"] == pytest.approx(0.3)
+
+
+def test_a_kept_database_makes_a_template_with_the_template_command(world, monkeypatch, capsys):
+    """--keep-loaded-database end to end: the attempt's own load stays as ELT_KEPT_<attempt id>, and the existing
+    template command builds a transform-only template from it (under a test name, since the real one exists)."""
+    import runpy
+
+    from elt_rlvr.destinations.snowflake import SnowflakeDestination
+    needs_hand()
+    task, dest, sandbox, _ = world
+
+    def act(area, sb):
+        write_all(area, sb, dest)
+        run_all(area, sb, full_oracle.commands(sb.workspace(area), wait=False))
+        return {"stop_reason": "submit"}
+
+    r = attempt(world, act, keep_loaded=True)  # also checks that nothing else of the attempt is left
+    kept, template = f"ELT_KEPT_{r['attempt_id']}".upper(), f"ELT_TPLTEST_{r['attempt_id']}".upper()
+    try:
+        assert r["load"] == 1 and not r["gated"] and r["kept_database"] == kept
+        with dest._grader() as con:
+            cur = con.cursor()
+            assert cur.execute(f"show databases like '{kept}'").fetchall()
+            assert not cur.execute(f"show roles like 'ATTEMPT_{r['attempt_id'].upper()}_ROLE'").fetchall()
+        monkeypatch.setattr(SnowflakeDestination, "template", staticmethod(lambda task: template))
+        monkeypatch.setattr("sys.argv", ["make_snowflake_template.py", task.name, "--from", kept, "--isolation", "per_attempt"])
+        runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/setup/make_snowflake_template.py"), run_name="__main__")
+        assert "row counts match table.json" in capsys.readouterr().out
+        with dest._grader() as con:
+            cur = con.cursor()
+            tables = {t for t, in cur.execute(f'select table_name from "{template}".information_schema.tables '
+                                              f"where table_schema = '{task.name.upper()}'").fetchall()}
+            assert tables == {t.upper() for t in task.source_rows}  # the source tables and nothing else
+            schemas = {s for s, in cur.execute(f'select schema_name from "{template}".information_schema.schemata').fetchall()}
+            assert schemas == {"INFORMATION_SCHEMA", task.name.upper()}
+    finally:
+        with dest._grader() as con:
+            for name in (kept, template):
+                con.cursor().execute(f'drop database if exists "{name}"')
 
 
 def test_scripted_oracle_scores_one(world, tmp_path):

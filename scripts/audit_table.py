@@ -36,6 +36,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO), str(REPO / "tests")]
 
+from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION  # noqa: E402
+
 LOCAL = {  # name in elt_rlvr/scripted.py -> what it does
     "oracle": "the reference solution",
     "broken": "one rule of the task forgotten",
@@ -303,7 +305,8 @@ def main() -> None:
     parser.add_argument("--docker", action="store_true", help="local cases in a container with no network")
     parser.add_argument("--no-local", action="store_true", help="skip the local cases")
     parser.add_argument("--snowflake", action="store_true", help="also run the Snowflake cases (credentialed)")
-    parser.add_argument("--isolation", default=None, help="Snowflake: shared (default) or per_attempt")
+    parser.add_argument("--isolation", default=DEFAULT_ISOLATION, choices=ISOLATION,
+                        help="Snowflake: shared (default, the less isolated mode) or per_attempt (docs/isolation.md)")
     parser.add_argument("--agent-password-key", default=None, help="shared isolation: see docs/isolation.md")
     parser.add_argument("--official-python", default=sys.executable,
                         help="the Python that runs ELT-Bench's official commands (an environment with its requirements)")
@@ -319,7 +322,6 @@ def main() -> None:
     if not args.no_local:
         rows += local_rows(out / "local_runs", args.docker)
     if args.snowflake:
-        from elt_rlvr.settings import DEFAULT_ISOLATION
         env = REPO / ".env"
         if env.is_file():
             for line in env.read_text().splitlines():
@@ -327,7 +329,7 @@ def main() -> None:
                     key, value = line.strip().split("=", 1)
                     os.environ.setdefault(key, value)
         only = {n.strip() for n in args.only.split(",")} if args.only else None
-        rows += snowflake_rows(out, args.isolation or DEFAULT_ISOLATION, args.agent_password_key,
+        rows += snowflake_rows(out, args.isolation, args.agent_password_key,
                                args.official_python, only)
     (out / "audit_table.json").write_text(json.dumps(rows, indent=1, default=str))
     (out / "audit_table.md").write_text(table(rows) + "\n")
