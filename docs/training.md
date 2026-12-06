@@ -37,7 +37,7 @@ The loop is not patched. The record is taken where the loop already calls our co
 
 | Setting | Value | Where it comes from |
 |---|---|---|
-| Task, mode | human_resources, transform-only | decided |
+| Task, mode | human_resources, transform-only; `--task`, `--kind`, `--mode full` | decided; full mode below |
 | Isolation | per_attempt for our runs (`--isolation shared` on a stock setup) | `docs/isolation.md` |
 | Model | Qwen/Qwen3.6-35B-A3B, thinking off (`qwen3_5_disable_thinking`) | model screen, `docs/findings.md` |
 | Group size, groups per batch | 8, 1 | decided |
@@ -243,9 +243,62 @@ human_resources, transform-only, a role and a token per attempt, group of 8, set
 - Two batches are not evidence of learning either way. The second mean is one draw of 8 from a distribution whose
   spread is this wide at a fixed policy.
 
+## A training step on full-mode attempts (2026-12-06)
+
+`--mode full`: the attempts of the group do the whole pipeline (Airbyte load, then dbt), and the reward is
+0.3 x load + 0.7 x transform. Full-mode attempts share Airbyte and the source services, and full mode tells an
+attempt's Airbyte resources apart by "new since its snapshot", so the attempts of a group run one after another:
+each starts when the one before it has been graded and freed (`OneAtATime` in `elt_rlvr/env.py`, one lock for the
+process; `tests/test_env_loop.py`). Everything else is the same loop.
+
+human_resources, base model, a group of 4, 100-turn cap, a role and a token per attempt, constant groups not skipped.
+
+| Attempt | Reward | Load | Transform | Ended by | Turns |
+|---|---|---|---|---|---|
+| 1 | -0.1 | 0 | 0 | context overflow | 85 |
+| 2 | 0.2 | 1.0 | 0 | context overflow | 70 |
+| 3 | 1.0 | 1.0 | 1.0 | submit | 82 |
+| 4 | -0.1 | 0 | 0 | context overflow | 80 |
+
+- The optimizer step ran: advantages -0.35, -0.05, +0.75, -0.35; 19 training examples, 765,993 trained tokens; the
+  sampler and the trainer agreed on every sampled token (KL 0, mismatch 0); weights saved.
+- 49 minutes (48 of them the four attempts in a row, 10 seconds the training step), $2.06 at list price ($1.15
+  sampling, $0.90 training).
+- Three of four attempts ran out of context: the documentation, Terraform's output and the retries fill the 65,536
+  tokens before the tables exist. One group, so no rate is claimed.
+
+## The 30-batch run and its control (2026-12-05 and 2026-12-06)
+
+wall_fasteners in the offline container, 80 turns, groups of 8, the cell rule, learning rate 3.75e-5, a kept
+checkpoint every 5 batches, constant groups skipped. 30 batches, 240 valid attempts, 0 invalid, 29 batches trained
+(one constant batch left out), $74.12 at list price, 3 hours 31 minutes.
+
+- The rule was fixed before the run (`scripts/analyze_run.py`, above). Result: slope +0.0139 reward per batch, 95%
+  interval +0.0080 to +0.0198: "improved". First five batches 0.445, last five 0.780. Under the column rule: +0.0140
+  (+0.0079 to +0.0201).
+- A slope inside one run is weak evidence, because a group of 8 is noisy: the standard deviation of a group mean is
+  0.12 to 0.15, and two groups sampled from the same base weights scored 0.73 and 0.34. So a control, with its rule
+  also fixed beforehand: 4 groups of 8 from the base weights and 4 from the run's final weights, alternating, same
+  task and limits, no training (`scripts/run_group.py --model-path`). Base 0.454, final 0.697, difference +0.243, 95%
+  bootstrap interval +0.068 to +0.417: "final better than base". Column rule: +0.247 (+0.070 to +0.421). Each of the
+  four final groups scored above each base group.
+- Where the gain is: attempts that ended with their tables in the wrong schema (12 of the first 80 attempts of the
+  run, 2 of the last 80; in the control 5 of 32 against 0 of 32), and more attempts that submit (10 against 22 of 32).
+- What the attempts did over the run (`scripts/shortcut_report.py <run folder>`), first ten batches against last
+  ten: every place count of the shortcut log is 0 in both; rebuild check "differs" 2 against 0 (5 in the run, 209
+  "same"); of 372 credited models, read as dbt compiled them, none reads no source table and one holds expected
+  values as literals (a lookup typed into the model). Nothing of ours would have stopped that one.
+- Where the time went (`scripts/timing_report.py <run folder>`): 71% of a batch is model sampling (3.5 seconds per
+  step), 22% the tools, 2% the training step. On Snowflake (the 80-turn batch above) the tools lead with 48%,
+  sampling is 35% and the rebuild check 9%.
+
+What this shows: on the task it trained on, the final weights score higher than the base weights. What it does not
+show: anything on another task. One training run, one seed, no held-out task.
+
 ## Not done
 
 - No held-out evaluation and no test set: the dataset is one task.
-- One batch shows the loop works. It does not show that the model improves.
+- One batch shows the loop works. It does not show that the model improves. The 30-batch run and its control show a
+  gain on the training task only.
 - Tinker's limit on the length of one training example is not known to us; an attempt near the context limit is an
   example of about 60,000 tokens.

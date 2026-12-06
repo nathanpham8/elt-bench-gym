@@ -62,6 +62,9 @@ def main() -> int:
     ap.add_argument("--wall-clock-minutes", type=float, default=d.wall_clock_minutes, help="time cap per attempt")
     ap.add_argument("--task", default=d.task)
     ap.add_argument("--kind", default=d.kind, choices=["snowflake", "local", "local_container"])
+    ap.add_argument("--mode", default=d.mode, choices=["transform_only", "full"],
+                    help="full: the attempt also loads the sources through Airbyte (Snowflake only). The attempts of a "
+                         "full-mode group run one after another, because they share Airbyte")
     ap.add_argument("--isolation", default=d.isolation, choices=ISOLATION,
                     help="Snowflake only. per_attempt (default here): a role and a token per attempt. shared: "
                          "ELT-Bench's stock logins; attempts in a group can reach each other (docs/isolation.md)")
@@ -110,7 +113,8 @@ def main() -> int:
         ap.error(str(e))
 
     run = train.Run(
-        out=str(args.out.expanduser().resolve()), task=args.task, kind=args.kind, isolation=args.isolation,
+        out=str(args.out.expanduser().resolve()), task=args.task, kind=args.kind, mode=args.mode,
+        isolation=args.isolation,
         agent_password_key=args.agent_password_key, group_size=args.group_size, groups_per_batch=args.groups_per_batch,
         batches=args.batches, max_turns=args.max_turns, wall_clock_minutes=args.wall_clock_minutes,
         learning_rate=args.learning_rate, remove_constant_reward_groups=args.remove_constant_reward_groups,

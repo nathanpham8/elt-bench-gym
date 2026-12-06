@@ -298,3 +298,28 @@ def test_reran_and_differs_against_a_project_that_fails(tmp_path):
     assert rebuild["dbt_exit"] != 0 and rebuild["differs"] == ["wall_system_market"]
     assert rebuild["detail"].startswith("dbt run failed on the fresh copy")
     assert set(episode.REBUILD_OUTCOMES) == {"same", "differs", "project_error", "failed_on_our_side"}
+
+
+def test_a_full_mode_task_without_a_template_is_not_run_and_says_why(tmp_path, monkeypatch):
+    """Full mode reruns the project on a transform-only area, a clone of the task's template. A task that has none
+    (every official task but the one we made a template for) used to report a failure on our side."""
+    from types import SimpleNamespace
+
+    from elt_rlvr import backends
+    asked = []
+
+    class NoTemplate:
+        def has_template(self, task):
+            asked.append(task)
+            return False
+
+    monkeypatch.setattr(backends, "backend", lambda *a, **k: ("the task", NoTemplate(), None))
+    attempt = SimpleNamespace(mode="full", task=SimpleNamespace(name="amplitude"), area=SimpleNamespace(database="x"),
+                              sandbox=SimpleNamespace(inside=True),
+                              dest=SimpleNamespace(name="snowflake", runs=tmp_path, options=lambda: {},
+                                                   dbt_profile=lambda area, inside: {"p": {"outputs": {"dev": {}}}}))
+    result = episode.Attempt._rebuild(attempt, tmp_path, "project", {"load": 1}, [])
+    assert result["status"] == "not run" and "no transform-only template" in result["reason"] and asked == ["the task"]
+    # before the template is asked about: sources not all loaded identically is still its own reason
+    result = episode.Attempt._rebuild(attempt, tmp_path, "project", {"load": 0.5}, [])
+    assert result == {"status": "not run", "reason": "the sources were not all loaded identically"} and len(asked) == 1

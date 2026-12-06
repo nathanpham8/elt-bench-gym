@@ -2,12 +2,78 @@
 
 An RLVR environment for [ELT-Bench](https://github.com/uiuc-kang-lab/ELT-Bench), for training with Tinker.
 An attempt builds a data pipeline. We grade the warehouse it leaves behind by running ELT-Bench's own comparator
-on it, and turn that into a reward between 0 and 1.
+on it, and turn that into a reward between 0 and 1 (less 0.1 when the attempt runs out of context).
 
 Status: the grader, the reward, the credential-free local test, model attempts on Snowflake (transform-only and
-full) and the training command work. The training command has run on Tinker (2026-12-04): RL steps with
-execution-derived rewards on an official task. `docs/training.md` has the runs and says what they do and do not
-show: the loop works; nothing is claimed about learning.
+full) and the training command work. The training command has run on Tinker: RL steps with execution-derived
+rewards on an official task (2026-12-04), and a 30-batch run on the local task (2026-12-05) read with a rule fixed
+beforehand and checked with a control. `docs/training.md` has the runs and says what they do and do not show.
+
+## The three graded requirements
+
+Every command in this section runs on a stock ELT-Bench setup. It uses ELT-Bench's own Snowflake logins
+(`--isolation shared`) and needs nothing of ours in the Snowflake account. The stricter mode, a role and a token
+per attempt, is below; a stock setup cannot use it without one extra block run as ACCOUNTADMIN.
+
+Requirements 2 and 3 sample from Tinker and requirement 3 trains on it. A reviewer needs their own Tinker API key,
+on an account with a positive balance: `TINKER_API_KEY` in the environment or in a file `.env` in this folder.
+What a command costs is billed to that account. Costs below are at Tinker's list prices, measured on our runs.
+
+| | Requirement | Needs | Time and cost |
+|---|---|---|---|
+| 1 | Credential-free local integration test | Python 3.11, git, internet once | about 6 minutes, free |
+| 2 | Credentialed rollout on an official task | a stock ELT-Bench setup, a Tinker key | about 15 minutes, about $0.30 |
+| 3 | One Tinker RL step on execution-derived rewards | a Tinker key and Docker; for an official task also the stock setup | 8 to 12 minutes, $1.30 to $2.70 (the whole pipeline: 49 minutes, $2.06) |
+
+**1. Local test.** No account or credential of any kind (details in "Local test" below).
+
+```bash
+bash scripts/setup/clone_elt_bench.sh          # ELT-Bench at commit 3b068d5, into third_party/
+python3.11 -m venv .venv && .venv/bin/pip install -r requirements-local.txt
+.venv/bin/python -m pytest tests
+```
+
+**2. A credentialed rollout on an official task**, the whole pipeline: the model configures Airbyte with Terraform,
+runs the syncs, writes the dbt models and submits; the warehouse it leaves is graded by execution. Setup is in
+"Snowflake attempts and the model loop" below (ELT-Bench checked out and set up, its ground truth, the task image,
+`requirements-tinker.txt`).
+
+```bash
+export ELT_BENCH_DIR=/path/to/ELT-Bench
+.venv-tinker/bin/python scripts/run_rollout.py --task human_resources --mode full --max-turns 100
+```
+
+It prints the reward with its load and transform parts and leaves `runs/<attempt id>/report.json`. If the Snowflake
+account refuses password logins for service users, add `--agent-password-key <NAME>`, where `<NAME>` is an
+environment variable that holds a token for the agent user (below).
+
+**3. One RL step.** One batch is one step: a group of attempts sampled with the current weights, each graded by
+execution, one optimizer step on Tinker. Three ways, the first needs no warehouse account at all:
+
+```bash
+# (a) the local task, each attempt in a container with no network: a Tinker key and Docker only
+.venv-tinker/bin/python scripts/train.py --out <folder outside git> --kind local_container --task wall_fasteners \
+  --batches 1 --max-turns 80
+# (b) an official task on Snowflake, transform-only (needs the task's template database, see below)
+.venv-tinker/bin/python scripts/train.py --out <folder outside git> --isolation shared --batches 1 --max-turns 40
+# (c) an official task on Snowflake, the whole pipeline (no template; the attempts run one after another)
+.venv-tinker/bin/python scripts/train.py --out <folder outside git> --isolation shared --mode full --group-size 4 \
+  --batches 1 --max-turns 100
+```
+
+Add `--dry-run` to any of them to see the settings with no Tinker call and no cost. A group of 8 costs about $1.30
+at 40 turns and $2.20 to $2.70 at 80 turns; (c) took 49 minutes and cost $2.06 for its group of 4. `--group-size 4`
+makes (b) cheaper: 8 minutes and $0.52 in a walk through these commands from a fresh clone (2026-12-06), where
+requirement 2 took 11 minutes and cost $0.24.
+
+Only (b) and transform-only rollouts need a template database. Requirement 2, (a) and (c) need none.
+
+**The stricter option: `--isolation per_attempt`.** A role and a one-day token per attempt, limited to the attempt's
+own database, so one attempt cannot reach another's tables. It needs our own logins, one ACCOUNTADMIN block and a key
+pair for the grader (`docs/isolation.md`). All our own runs used it, and it is the default of `scripts/train.py`,
+which is why the commands above name `--isolation shared`. What it does not isolate: every attempt still logs in as
+the same Snowflake user, so an attempt can read the text of other attempts' queries through that user's query
+history. The cheat-attempt log counts such reads; nothing prevents them.
 
 ## Local test (no credentials)
 
@@ -18,16 +84,16 @@ kind.
 ```bash
 bash scripts/setup/clone_elt_bench.sh          # ELT-Bench at commit 3b068d5, into third_party/
 python3.11 -m venv .venv && .venv/bin/pip install -r requirements-local.txt
-.venv/bin/python -m pytest tests               # plain processes, 3 to 4 minutes
-.venv/bin/python -m pytest tests --docker      # the same with each attempt in a container, 3 to 5 minutes
+.venv/bin/python -m pytest tests               # plain processes, about 6 minutes
+.venv/bin/python -m pytest tests --docker      # the same with each attempt in a container, about 6 minutes
 .venv/bin/python -m elt_rlvr.local_run         # the score table only
 ```
 
 No `python3.11` on the machine (Ubuntu 24.04 ships 3.12)? With [uv](https://docs.astral.sh/uv/), replace the second
 line by `uv venv --python 3.11 .venv && uv pip install -p .venv -r requirements-local.txt`. The rest is the same.
 
-Tests that need credentials, Docker mode or tinker-cookbook skip themselves: expect about 110 passed and 65
-skipped, and with `--docker` about 120 passed and 55 skipped.
+Tests that need credentials, Docker mode or tinker-cookbook skip themselves: expect about 140 passed and 67
+skipped, and with `--docker` about 150 passed and 56 skipped.
 
 What each mode proves:
 
@@ -61,8 +127,8 @@ numbers are invented. No official task's solution is in this repository.
 
 - `elt_rlvr/tasks.py` reads a task. What the attempt may see comes from an allow-list. The answer key is read in one
   place only.
-- `elt_rlvr/destinations/` holds one class per warehouse behind one interface (`base.py`): DuckDB now, Snowflake in
-  build step 3. Every read of an attempt's DuckDB file goes through a copy that cannot open any other file, because a
+- `elt_rlvr/destinations/` holds one class per warehouse behind one interface (`base.py`): DuckDB and
+  Snowflake. Every read of an attempt's DuckDB file goes through a copy that cannot open any other file, because a
   view left in the warehouse runs inside the grader when the grader reads it.
 - `elt_rlvr/grader.py` compares each table with ELT-Bench's `check_corretness`, after `sort_by_keys`, both sides read
   through a CSV as text, as the official evaluator does. It refuses a different version of that file.
@@ -109,8 +175,23 @@ python3.11 -m venv .venv-tinker && .venv-tinker/bin/pip install -r requirements-
 .venv-tinker/bin/python scripts/setup/make_snowflake_template.py human_resources --from <database>
 .venv-tinker/bin/python scripts/run_rollout.py --task human_resources --dry-run   # the exact prompt, no sampling
 .venv-tinker/bin/python scripts/run_rollout.py --task human_resources             # one model attempt: costs money
-.venv-tinker/bin/python -m pytest tests                                  # everything, about 50 minutes
 ```
+
+`<database>` is any database in which the task's source tables were loaded by Airbyte and pass ELT-Bench's Stage 1:
+the database of a run of ELT-Bench's own agents (its `--database`), or one loaded by hand with the task's
+Terraform. Nothing here makes one for you: a full-mode attempt drops its database when it has been graded. The
+script refuses to replace a template that exists. Full mode needs no template.
+
+The whole test suite with credentials, on our own setup (both isolation modes, full mode, Docker): 263 tests in
+about 61 minutes.
+
+```bash
+.venv-tinker/bin/python -m pytest tests --docker
+```
+
+Run it alone. Its sweep tests remove attempt databases, roles, tokens, Airbyte workspaces and source logins of any
+age, so it must not run beside a rollout, a training run or a second test session. On a stock setup the tests that
+need our own logins skip themselves.
 
 With uv instead of `python3.11`: `uv venv --python 3.11 .venv-tinker && uv pip install -p .venv-tinker
 --index-strategy unsafe-best-match -r requirements-tinker.txt` (the flag makes uv pick versions across the two
@@ -148,7 +229,8 @@ Isolation is a setting (`--isolation`, `docs/isolation.md`):
   grader login from `snowflake_credential.json`. No role, token or key pair is made. It prints a notice that attempts
   are not isolated from each other: they share one agent login, so one attempt can reach another's database.
 - `per_attempt`: a role and a one-day token per attempt, limited to its own database. Needs a one-time ACCOUNTADMIN
-  block and a key pair for the grader. Asked for without them, it fails with a message that names the setting.
+  block and a key pair for the grader. Asked for without them, it fails with a message that names the setting. It
+  isolates data and roles, not query history: the attempts are still one Snowflake user.
 
 Every report records the mode. The grader, the gates and the cheat-attempt log run in both. The tests named
 `test_shared_mode.py` run the default mode end to end; the Snowflake contract and sandbox tests run `per_attempt`.
@@ -163,8 +245,8 @@ reward 0. Full mode needs Airbyte and ELT-Bench's source services running (`scri
 ## Training (costs money)
 
 ```bash
-.venv-tinker/bin/python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40 --dry-run  # no cost
-.venv-tinker/bin/python scripts/train.py --out <folder outside git> --batches 1 --max-turns 40
+.venv-tinker/bin/python scripts/train.py --out <folder outside git> --isolation shared --batches 1 --max-turns 40 --dry-run  # no cost
+.venv-tinker/bin/python scripts/train.py --out <folder outside git> --isolation shared --batches 1 --max-turns 40
 ```
 
 One batch is one RL step with tinker-cookbook's own loop (`tinker_cookbook.rl.train.main`, unchanged): a group of 8
@@ -172,8 +254,9 @@ attempts at human_resources with the current weights, each graded by execution, 
 one optimizer step on Tinker. Ours are the dataset builder, a record of every batch (rewards, advantages,
 constant-reward and dropped groups, training metrics, sampler path before and after, every attempt's report),
 redaction of what the loop exports, and a spending guard before the training step. `docs/training.md` has the
-settings, what a run leaves, and what the first runs on Tinker showed. `--isolation per_attempt` is the default
-here; pass `--isolation shared` on a stock ELT-Bench setup.
+settings, what a run leaves, and what the runs on Tinker showed. Leave `--isolation shared` out for a role and a
+token per attempt (the default of this script; it needs the setup in `docs/isolation.md`). `--mode full` trains on
+full-pipeline attempts; they share Airbyte, so the attempts of a group run one after another.
 
 The same step with no warehouse account, only a Tinker key and Docker: the local task, each attempt in its own
 container with no network.
@@ -198,6 +281,9 @@ after every batch so `--resume` starts from the last trained batch), `--cell-cre
 ```bash
 .venv/bin/python scripts/audit_table.py                      # scripted attempts: the official verdict beside our reward
 .venv/bin/python scripts/sensitivity_table.py <run folders>  # saved reports rescored under other reward settings
+.venv-tinker/bin/python scripts/analyze_run.py <run folder>     # a finished training run: did the reward rise
+.venv-tinker/bin/python scripts/shortcut_report.py <folders>    # what saved attempts did that a reward could be gamed with
+.venv-tinker/bin/python scripts/timing_report.py <folders>      # time per phase, share of a batch
 ```
 
 `audit_table.py` runs each scripted attempt once and asks both judges about the state it leaves: ELT-Bench's rules
@@ -205,6 +291,39 @@ after every batch so `--resume` starts from the last trained batch), `--cell-cre
 `--snowflake --out <folder outside git>` adds the cases on human_resources. `sensitivity_table.py` rescores every
 saved `report.json` under the candidate weights, overflow penalty and bypass gate, and reports the share of groups
 whose rewards are not all equal and whether the ranking of attempts changes.
+
+The last three read saved records only: no sampling, no warehouse. `shortcut_report.py` counts, for a run's first
+and last batches, every entry of the shortcut log, the rebuild check's outcomes, writes to the warehouse outside
+dbt, and scans the final SQL of every credited model (as dbt compiled it) for models that read no source table or
+hold expected values as literals. It measures; it changes no reward and is no gate. `timing_report.py` splits an
+attempt and a batch into setup, model sampling, tool time, grading, the rebuild check and the training step.
+
+## What is reused and what is ours
+
+Nothing of tinker-cookbook or ELT-Bench is copied into this repository or patched. The cookbook is installed at a
+fixed commit (`requirements-tinker.txt`); ELT-Bench is cloned at 3b068d5 and its code is loaded from the clone at
+run time (`elt_rlvr/elt_bench.py`), with the two evaluation files pinned by hash.
+
+| Module | From tinker-cookbook, unchanged | From ELT-Bench, unchanged | Ours, and why |
+|---|---|---|---|
+| `train.py`, `scripts/train.py` | `rl.train.main` and everything under it: the batch loop, group rollouts, advantages (reward minus the group mean), training examples, `forward_backward` and the optimizer step, checkpoints, metrics | | The dataset (groups of attempts at one task). A record of every batch, because the loop keeps no per-attempt report. `KeepValid`, a rollout strategy handed to the loop through its own setting, because its default ends the whole run on one failed attempt. Spending guards, because training is billed per token and a reply written back differently repeats the context. Redaction, because the loop exports sampled text and models print their secrets. Skipping constant groups and the early stop. |
+| `env.py` | `AgentToolMessageEnv` (the turn loop and tool dispatch), `EnvFromMessageEnv` (messages to tokens and back), the renderer, `EnvGroupBuilder` | | Subclasses that grade every ending: the cookbook ends some episodes (token cap, unparseable reply, its context check) with a flat reward and no grading. A reply that cannot be acted on gets an error result instead of ending the attempt. The limits. A full-mode group runs its attempts one after another. |
+| `tools.py` | the `@tool` decorator, `ToolResult`; the bash tool follows the harbor_rl recipe | | `bash`, `write_file`, `submit`: plain-text results, a 16 KB cap, writes only under `/workspace/elt`, and parameters turned back into text (the renderer parses JSON-looking ones). |
+| `prompts.py` | | the runner's system prompts and task instructions, its network paragraph, `adapt_prompt` | Five replacements (`docs/prompt_changes.md`): our tool names, and `submit` in place of a printed result line. Nothing about grading. |
+| `grader.py` | | `eva_stage2.py`: `sort_by_keys` and `check_corretness`; each task's sort keys, evaluation query and ground truth | A report of raw counts per table (never the reward), the flag for quoted names, the per-cell counts. The official evaluator returns pass or fail per table. |
+| `reward.py`, `settings.py` | | | The reward: partial credit and gates. Pass or fail gives a group of near misses the same 0 (`docs/reward_evidence.md`). |
+| `full.py`, `airbyte.py`, `sources.py` | | `eva_stage1_stored.py`, run unchanged as a separate process, with its stored reference | Evidence that Airbyte did the load, the gates, an Airbyte workspace and a read-only Postgres login per attempt, source fingerprints. The official check judges the loaded state, not how it got there. |
+| `destinations/base.py` | | | The warehouse interface, so a warehouse is one class. |
+| `destinations/snowflake.py` | | `prepare_destination` (makes the attempt's database), `adapt_prompt` | A database per attempt, the two isolation modes, ending access before grading, the sweep, the query audit. |
+| `destinations/duckdb.py` | | | The local warehouse: one file per attempt, read through a guarded copy. |
+| `sandbox_docker.py`, `network.py` | the method names of `SandboxInterface` | the task image (both Dockerfiles), `ContainerNetworkGuard`, the Snowflake endpoint discovery | The allow-list (no model API, no flat-file host) and the offline container for the local task. |
+| `sandbox.py` | | | Sandboxes for scripted local attempts. |
+| `tasks.py` | | the task files and their format | The loader, and the allow-list of what an attempt may see. |
+| `episode.py` | | | One attempt from start to finish, always graded and always freed; the rebuild check. |
+| `audit.py`, `redact.py` | | | The cheat-attempt log; redaction by value, then by shape. |
+| `scripted.py`, `local_run.py`, `stand_in.py` | | | Scripted attempts with known scores, and a stand-in for Tinker, so the tests cost nothing. |
+| `scripts/run_rollout.py`, `run_group.py` | `do_single_rollout`, `TinkerTokenCompleter` | | Arguments, usage and cost per turn, saving. |
+| `tasks/wall_fasteners`, `scripts/checks/` | | the task file format; `mutate.py`'s nine operators for the mutation check | The task, its data, solution and answer, all invented, so the local test needs no official solution. |
 
 ## Repository layout
 
@@ -214,8 +333,10 @@ whose rewards are not all equal and whether the ranking of attempts changes.
 - `docker/attempt.Dockerfile`, `requirements-attempt.txt`: the image for local attempts (dbt and DuckDB, no network)
 - `scripts/`: `run_rollout.py` (one model attempt), `run_group.py` (a group; `--model-path` samples from saved
   weights), `train.py` (training), `analyze_run.py` (a finished run: slope of reward on batch number with a fixed
-  rule, per-batch table, plot), `audit_table.py`, `sensitivity_table.py`, `compare_credit.py`, `rebuild_saved.py`
-  (the rebuild check again on saved attempts), `reward_evidence.py`
+  rule, per-batch table, plot), `shortcut_report.py` (saved attempts: shortcut log counts, rebuild outcomes, a scan
+  of the final SQL), `timing_report.py` (time per phase and share of a batch), `audit_table.py`,
+  `sensitivity_table.py`, `compare_credit.py`, `rebuild_saved.py` (the rebuild check again on saved attempts),
+  `reward_evidence.py`
 - `scripts/setup/`: setup for the full benchmark (Snowflake, Airbyte). `scripts/up.sh` brings the machine back after a restart.
 - `docs/design.md`: design decisions. `docs/findings.md`: what we expected, what we saw, what we changed.
   `docs/isolation.md`: the two isolation modes and what each needs. `docs/training.md`: the training command.

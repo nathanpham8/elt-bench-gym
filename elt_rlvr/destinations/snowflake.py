@@ -143,6 +143,11 @@ class SnowflakeDestination(Destination):
     def template(task: Task) -> str:
         return f"ELT_TPL_{task.name.upper()}"
 
+    def has_template(self, task: Task) -> bool:
+        """Whether the task's transform-only template database exists (made once per task, by hand)."""
+        with self._grader() as con:
+            return bool(con.cursor().execute(f"show databases like {_lit(self.template(task))}").fetchall())
+
     def names(self, area: Area) -> tuple[str, str, str, str]:
         """database, schema, role, token name. Shared mode: the stock agent role, and no token."""
         db = f"ATTEMPT_{area.attempt_id}".upper()

@@ -292,3 +292,117 @@ def test_an_attempt_that_cannot_start_stands_in_its_group_and_the_others_run(ren
     asyncio.run(do_single_rollout(Scripted(tok, ["done" + END]), env))
     assert env.attempt.report["status"] == "graded"
     asyncio.run(builder.cleanup())
+
+
+class OracleOnceStarted(Scripted):
+    """The oracle's replies, made at the first call: an attempt that waits for its turn has no paths before that."""
+
+    def __init__(self, tok, attempt):
+        super().__init__(tok, [])
+        self.attempt = attempt
+
+    async def __call__(self, model_input, stop, *, max_tokens=None):
+        if not self.prompts:
+            self.turns = list(oracle_turns(self.attempt))
+        return await super().__call__(model_input, stop, max_tokens=max_tokens)
+
+
+def _taking_turns(tmp_path, renderer, n, monkeypatch):
+    """n unstarted local attempts behind OneAtATime, as the builder makes them for a full-mode group, and the order
+    in which their starts and ends happen."""
+    from elt_rlvr.env import OneAtATime
+    r, _ = renderer
+    events, real_start, real_finish, real_abort = [], Attempt.start, Attempt.finish, Attempt.abort
+
+    def start(self):
+        ok = real_start(self)
+        events.append(("start", id(self)))
+        return ok
+
+    def finish(self, outcome):
+        events.append(("end", id(self)))
+        return real_finish(self, outcome)
+
+    def abort(self, reason="aborted"):
+        if self.report is None:
+            events.append(("end", id(self)))
+        return real_abort(self, reason)
+
+    monkeypatch.setattr(Attempt, "start", start)
+    monkeypatch.setattr(Attempt, "finish", finish)
+    monkeypatch.setattr(Attempt, "abort", abort)
+    task, dest, sandbox = backend("local", "wall_fasteners", "transform_only", tmp_path)
+    attempts = [Attempt(task, dest, sandbox, log=tmp_path / "log.jsonl") for _ in range(n)]
+    turn = asyncio.Lock()
+    return attempts, [OneAtATime(a, r, Limits(), turn) for a in attempts], events
+
+
+def test_full_mode_attempts_of_one_group_run_one_after_another(renderer, tmp_path, monkeypatch):
+    _, tok = renderer
+    attempts, envs, events = _taking_turns(tmp_path, renderer, 3, monkeypatch)
+    assert all(a.area is None for a in attempts)  # nothing is started when the group is made
+
+    async def group():
+        return await asyncio.gather(*(do_single_rollout(OracleOnceStarted(tok, a), env)
+                                      for a, env in zip(attempts, envs)))
+
+    trajectories = asyncio.run(group())
+    # start, end, start, end, start, end: no attempt starts before the one ahead of it has ended
+    assert [kind for kind, _ in events] == ["start", "end"] * 3
+    assert [events[i][1] for i in (0, 2, 4)] == [events[i][1] for i in (1, 3, 5)]
+    assert [a.report["reward"] for a in attempts] == [1, 1, 1] and all(gone(a) for a in attempts)
+    assert [t.transitions[-1].reward for t in trajectories] == [1, 1, 1]
+    assert all(env.message_env.attempt is a and env.usage["turns"] > 0 for env, a in zip(envs, attempts))
+
+
+def test_a_full_mode_attempt_that_fails_gives_the_turn_to_the_next(renderer, tmp_path, monkeypatch):
+    from elt_rlvr import train
+    from elt_rlvr.sandbox import LocalSandbox
+    _, tok = renderer
+    attempts, envs, events = _taking_turns(tmp_path, renderer, 3, monkeypatch)
+    real, failures = LocalSandbox.start, []
+
+    def start_once_broken(self, area, task=None):
+        if len(failures) < 2:  # the first attempt to ask fails, and so does its one retry
+            failures.append(area.attempt_id)
+            raise DestinationDown("simulated: the sandbox cannot be started")
+        return real(self, area, task)
+
+    monkeypatch.setattr(LocalSandbox, "start", start_once_broken)
+
+    async def group():
+        with pytest.raises(InvalidAttempt, match="setup: simulated"):  # 1: cannot start, nothing sampled
+            await do_single_rollout(Scripted(tok, ["done" + END]), envs[0])
+        await envs[1].initial_observation()  # 2: started, then its sampling fails outside any step
+        waiting = asyncio.ensure_future(do_single_rollout(OracleOnceStarted(tok, attempts[2]), envs[2]))
+        await asyncio.sleep(0.2)
+        assert attempts[2].area is None and not waiting.done()  # 3 waits while 2 holds the turn
+        entry = train.invalidate(1, envs[1], train.SamplingFailed("simulated"))  # what the rollout strategy does
+        assert entry["reason"] == "sampling: simulated" and attempts[1].report["status"] == "invalid"
+        return await waiting
+
+    trajectory = asyncio.run(group())
+    assert trajectory.transitions[-1].reward == 1 and attempts[2].report["reward"] == 1
+    assert attempts[0].report["status"] == "invalid" and envs[0].usage["turns"] == 0
+    assert not list(tmp_path.glob("*/area"))  # everything freed
+
+
+def test_a_full_mode_group_of_four_is_built_and_the_training_script_takes_the_mode(tmp_path):
+    import subprocess
+    import sys
+    from elt_rlvr.env import OneAtATime
+    from elt_rlvr.tasks import REPO
+    from elt_rlvr.env import full_mode_turn
+    builder = EltEnvGroupBuilder("wall_fasteners", 4, kind="local", mode="full", runs=str(tmp_path))  # no refusal
+    assert builder.mode == "full" and builder.group_size == 4 and OneAtATime.__mro__[1].__name__ == "Env"
+
+    async def two_groups():  # every group of the process takes its turns on the same lock
+        return full_mode_turn() is full_mode_turn()
+
+    assert asyncio.run(two_groups())
+    done = subprocess.run([sys.executable, str(REPO / "scripts/train.py"), "--kind", "local_container", "--task",
+                           "wall_fasteners", "--mode", "full", "--group-size", "4", "--dry-run", "--out",
+                           str(tmp_path / "run")], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    shown = json.loads(done.stdout[done.stdout.index("{"):done.stdout.rindex("}") + 1])
+    assert shown["mode"] == "full" and shown["group_size"] == 4 and shown["attempts_in_all"] == 4

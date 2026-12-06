@@ -318,6 +318,10 @@ class Attempt:
         from elt_rlvr.backends import backend
         task, dest, sandbox = backend(self.dest.name, self.task.name, "transform_only", self.dest.runs,
                                       **self.dest.options())
+        if not getattr(dest, "has_template", lambda task: True)(task):
+            # the rerun needs the task's source tables already loaded: without a template there is nothing to run on
+            return {"status": "not run", "reason": "no transform-only template for this task "
+                                                   "(scripts/setup/make_snowflake_template.py makes one)"}
         return _rebuild(task, dest, sandbox, Grader(dest), workspace, rel, self.area.database, first, "transform_only",
                         commands=commands, old=old)
 
@@ -519,8 +523,10 @@ def _write_new(path: Path, text: str) -> None:
 
 def _rebuild(task, dest, sandbox, grader, attempt_workspace: Path, rel: str, old_database: str, first: dict, mode: str,
              seconds: float | None = None, commands=(), old: dict | None = None) -> dict:
-    """Rerun the submitted dbt project on a fresh copy and compare. Log only. Separates a working pipeline from a
-    warehouse that merely holds the right tables. The result's `status` is one of four outcomes:
+    """Rerun the submitted dbt project on a fresh copy and compare. Log only. Tells a warehouse whose tables the
+    saved project builds from one holding tables the project does not build (made by hand, or built from files
+    changed afterwards). Answers typed into a model as literals rebuild the same and are not noticed. The result's
+    `status` is one of four outcomes:
 
     - same: every table grades as it did for the attempt (whatever dbt's exit code);
     - differs: dbt ran through (exit 0) and a table grades differently;

@@ -34,7 +34,8 @@ Distinct reward values among failing mutants: 6 (0.5, 0.5714, 0.6071, 0.6429, 0.
 Invalid attempts: 0. Tables where a full cell count disagrees with the official column verdict: 0 (second run).
 
 ## What it shows
-- Pass/fail gives 71 of the 79 single-bug attempts the same 0 as doing nothing (73 in a second run, see below). Our reward gives none of them 0:
+- Pass/fail gives 71 of the 79 single-bug attempts the same 0 as doing nothing (73 in a second run, see below; 72
+  in a rerun on 2026-12-06, where only the tie_break row differs: 3 of its 4 mutants caught). Our reward gives none of them 0:
   failing mutants earn 0.50 to 0.71 (mean 0.655), the oracle 1, the do-nothing attempt 0. The 8 that score 0.50
   changed the row count, so their table earns nothing. In a group of attempts that
   all have one bug, pass/fail gives no learning signal and our reward does.
@@ -56,6 +57,8 @@ Invalid attempts: 0. Tables where a full cell count disagrees with the official 
   boundary or a wrong join key. There are only 6 distinct reward values among them.
 - Anything about model attempts. Mutants are single, local edits of a correct solution. Model mistakes can be
   larger, several at once, or of kinds no operator makes.
-- Anything beyond one small task, DuckDB and transform-only mode. Snowflake, the load score and full mode are untested.
-- That training with this reward improves a model. No training has run.
+- Anything beyond one small task, DuckDB and transform-only mode. Snowflake, the load score and full mode are not
+  part of this evidence.
+- That training with this reward improves a model. Nothing here was trained (the training runs are in
+  `docs/training.md`).
 - That the reward cannot be gamed. Two cheating attempts score 0; the step 5 audit tests more.

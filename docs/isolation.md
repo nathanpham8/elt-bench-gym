@@ -1,7 +1,8 @@
 # Isolation: shared or per_attempt
 
 One setting decides how attempts are kept apart in Snowflake. It is `isolation`, on `SnowflakeDestination`,
-`backend(...)`, `EltEnvGroupBuilder` and both run scripts (`--isolation`). The default is `shared`. Every report
+`backend(...)`, `EltEnvGroupBuilder` and both run scripts (`--isolation`). The default is `shared`, except in
+`scripts/train.py` and `scripts/rebuild_saved.py`, where it is `per_attempt` (what our own runs used). Every report
 records which mode it ran in (`"isolation"`).
 
 | | shared (default) | per_attempt |
@@ -12,6 +13,7 @@ records which mode it ran in (`"isolation"`).
 | Made per attempt | one database | one database, one role, one token |
 | Account setup beyond stock ELT-Bench | none | one ACCOUNTADMIN block and a key pair (below) |
 | Can an attempt reach another attempt's database? | yes | no |
+| Can an attempt read the text of another attempt's queries? | yes | yes (one Snowflake user: see below) |
 | Access ended before grading? | no (waits for running statements) | yes (token removed, sessions ended) |
 | Grader reads as | the grader's role, like ELT-Bench's evaluator | the attempt's own role |
 | Cheat-attempt log: queries found by | the attempt's database | the attempt's role |
@@ -20,6 +22,13 @@ The same in both modes: each attempt gets its own database `ATTEMPT_<ID>` made b
 `prepare_destination`, its own container and network allow-list, the grader, the reward, every gate, the rebuild
 check and the cheat-attempt log. Full mode also keeps its own Airbyte workspace and read-only Postgres login per
 attempt in both modes: those are on the source side and need nothing from Snowflake.
+
+What per_attempt isolates is data and roles: an attempt's token cannot use another attempt's role, see its
+database, or read the template. It does not isolate query history. Every attempt logs in as the same Snowflake user,
+and that user can read its own query history under any of its roles, so an attempt can read the SQL that other
+attempts and earlier runs executed. The cheat-attempt log counts such reads (`query_history_reads`, and
+`query_history` among the transcript counts); nothing prevents them. A Snowflake user per attempt would close this
+and is not built. The local container (`--kind local_container`) has no shared warehouse and no such channel.
 
 ## shared: a stock ELT-Bench setup is enough
 

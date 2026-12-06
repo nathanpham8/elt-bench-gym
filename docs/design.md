@@ -10,9 +10,10 @@ The grader knows tasks and tables, never warehouses. The reward knows only the r
 - A quick health check runs before each attempt, so none starts against a broken database.
 - Invalid attempts: only when the attempt cannot have caused the failure. Anything it could have caused scores 0.
 - Gates zero the reward only for changed or missing source tables. Extra tables are logged.
-- Rebuild check: rerun the attempt's dbt project on a fresh copy and compare. Log-only for now, and run only for
-  attempts that earned credit. It is the check that separates a working pipeline from a warehouse that merely
-  holds the right tables.
+- Rebuild check: rerun the attempt's dbt project on a fresh copy and compare. Log-only, and run only for attempts
+  that earned credit. It tells a warehouse whose tables the saved project builds from one that holds tables the
+  project does not build: made by hand, or built from files that were changed afterwards. It does not notice
+  answers typed into a model as literals: such a project rebuilds the same tables, and the check says "same".
 - Quoted column names: match the official result (the table scores 0), record a flag and the score it would have had.
 - Each GradeReport is saved as JSON under runs/<id>/, with a one-line summary appended to a run log, so rewards can be
   recomputed under other weights without rerunning. The 0.5 partial-credit factor and the two weights live in one settings file.

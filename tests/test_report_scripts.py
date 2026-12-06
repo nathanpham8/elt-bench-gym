@@ -300,3 +300,152 @@ def test_analyze_run_applies_the_fixed_rule(tmp_path, capsys, monkeypatch):
     group.write_text(json.dumps(data))
     with pytest.raises(SystemExit, match="trained on 0.3"):
         ar.load(tmp_path / "flat")
+
+
+# ---- shortcut_report.py and timing_report.py: saved records only ---------------------------------------------------
+
+WF = SCRIPTS.parent / "tasks/wall_fasteners"
+CLEAN = """with wall_systems as (select * from "db"."wall_fasteners"."wall_systems"),
+p as (select * from "db" . "wall_fasteners" . wall_products)
+select w.*, p.sku from wall_systems w join p on true join "db"."wall_fasteners"."fasteners" f on true"""
+
+
+def _attempt(folder, batch, name, models=None, written=None, reward=1.0, rebuild="same", bash=(), rows=(4, 4), task="wall_fasteners"):
+    """One saved attempt of a run folder: its report inside group_0.json, its workspace and its transcript."""
+    home = folder / f"batch_{batch:06d}" / name
+    for model, sql in (models or {}).items():  # as dbt compiled it
+        path = home / "workspace/elt/proj/target/compiled/proj/models" / f"{model}.sql"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(sql)
+    (home / "workspace/elt/proj").mkdir(parents=True, exist_ok=True)
+    (home / "workspace/elt/proj/dbt_project.yml").write_text("name: proj\n")
+    for model, sql in (written or {}).items():
+        (home / "workspace/elt/proj/models").mkdir(exist_ok=True)
+        (home / "workspace/elt/proj/models" / f"{model}.sql").write_text(sql)
+    (home / "transcript.json").write_text(json.dumps([{"role": "assistant", "content": "", "tool_calls": [
+        {"function": {"name": "bash", "arguments": json.dumps({"command": c})}} for c in bash]}]))
+    report = {"status": "graded", "task": task, "reward": reward, "gated": False, "flags": [],
+              "tables": {m: {"status": "ok", "match": reward == 1, "rows_got": rows[0], "rows_expected": rows[1]}
+                         for m in ("wall_system_market", "fastener_type_opportunity")},
+              "rebuild": {"status": rebuild} if rebuild else None,
+              "audit": {"transcript": {"commands": 10 + len(bash), "package_install": 1, "any": 0}, "query_history_reads": 0},
+              "seconds": {"setup": 2.0, "attempt": 100.0, "grade": 1.0, "rebuild": 5.0}}
+    group = folder / f"batch_{batch:06d}" / "group_0.json"
+    data = json.loads(group.read_text()) if group.is_file() else {"group": 0, "batch": batch, "attempts": []}
+    data["attempts"].append({"index": len(data["attempts"]), "attempt_id": name, "reward": reward, "turns": 30, "report": report})
+    group.write_text(json.dumps(data))
+
+
+def test_shortcut_report_counts_the_log_the_rebuild_outcomes_and_scans_the_final_sql(tmp_path, capsys, monkeypatch):
+    sr = load("shortcut_report")
+    run = tmp_path / "run"
+    brand = next(v for v, column in sr.expected_values(WF / "grader/gt_duckdb/fastener_type_opportunity.csv")["strings"].items()
+                 if column == "leading_specified_brand")
+    share = next(x for x in sr.expected_values(WF / "grader/gt_duckdb/fastener_type_opportunity.csv")["numbers"] if x != int(x))
+    typed = f"select 'a' as fastener_type, {share!r} as own_brand_fit_pct, 100 as n, '{brand}' as leading_specified_brand"
+    # batch 0: a clean attempt, and one whose target was made by hand and whose model holds only typed-in values
+    _attempt(run, 0, "clean", {"wall_system_market": CLEAN, "fastener_type_opportunity": "select * from \"db\".\"wall_fasteners\".fastener_requirements"})
+    _attempt(run, 0, "typed", {"wall_system_market": CLEAN, "fastener_type_opportunity": typed}, rebuild="differs",
+             bash=["duckdb /warehouse/w.duckdb \"create or replace table wall_fasteners.fastener_type_opportunity as select 1\"",
+                   "grep -A2 'CREATE TABLE' logs/dbt.log", "dbt run --select x  # insert into nothing"])
+    # batch 1: a model that reads another model (counted through it), a CTE named like a source that reads none,
+    # a model that reads a file, and an attempt with no credit (wrong row count: not scanned)
+    _attempt(run, 1, "through", {"stg": "select * from \"db\".\"wall_fasteners\".\"fasteners\"", "wall_system_market": "select * from \"db\".\"wall_fasteners\".\"stg\"",
+                                 "fastener_type_opportunity": "with fasteners as (select 1 as x) select * from fasteners"})
+    _attempt(run, 1, "file", {"wall_system_market": "select * from read_csv_auto('/workspace/data/wall_systems.csv')",
+                              "fastener_type_opportunity": CLEAN}, rebuild=None)
+    _attempt(run, 1, "nothing", {"wall_system_market": typed, "fastener_type_opportunity": typed}, reward=0.0, rows=(3, 4), rebuild=None)
+    # batch 2: no compiled files, so the model files as written, with dbt's own way of naming a table
+    _attempt(run, 2, "written", written={"wall_system_market": "{{ config(materialized='table') }} select * from {{ source('raw', 'wall_products') }} -- 'x'",
+                                         "fastener_type_opportunity": "select * from {{ ref('wall_system_market') }}"})
+    rows = sr.attempts_of(run)
+    assert [r["attempt"] for r in rows] == ["clean", "typed", "through", "file", "nothing", "written"]
+    result = sr.build(rows, period=1)
+    assert list(result["periods"]) == ["first 1 batches", "batches between", "last 1 batches", "all"]
+    first, between, last, whole = result["periods"].values()
+    assert whole["shortcut_log"]["transcript.commands"] == {"total": 63, "attempts": 6}
+    assert whole["shortcut_log"]["transcript.any"] == {"total": 0, "attempts": 0} and "query_history_reads" in whole["shortcut_log"]
+    assert first["rebuild"] == {"same": 1, "failed_on_our_side": 0, "project_error": 0, "differs": 1, "not run": 0}
+    assert between["rebuild"]["not run"] == 2 and between["credited_attempts"] == 2 and whole["rebuild"]["same"] == 3
+    # only a command that reaches the warehouse counts as a write outside dbt: not a grep, not a dbt command
+    assert first["wrote_outside_dbt"] == 1 and first["made_target_outside_dbt"] == 1 and whole["wrote_outside_dbt"] == 1
+    assert result["made_target_outside_dbt"] == [(0, "typed")]
+    scan = {name: p["sql_scan"] for name, p in result["periods"].items()}
+    assert scan["first 1 batches"] == {"models_scanned": 4, "read_as_compiled": 4, "read_as_written": 0, "sql_not_found": 0,
+                                       "reads_no_source": 1, "reads_a_file": 0, "expected_value_as_literal": 1}
+    assert scan["batches between"]["models_scanned"] == 4 and scan["batches between"]["reads_no_source"] == 2  # the CTE, and the file reader
+    assert scan["batches between"]["reads_a_file"] == 1 and scan["batches between"]["expected_value_as_literal"] == 0
+    assert scan["last 1 batches"] == {"models_scanned": 2, "read_as_compiled": 0, "read_as_written": 2, "sql_not_found": 0,
+                                      "reads_no_source": 0, "reads_a_file": 0, "expected_value_as_literal": 0}
+    cases = {(c["attempt"], c["model"]): c for c in result["cases"]}
+    assert set(cases) == {("typed", "fastener_type_opportunity"), ("through", "fastener_type_opportunity"), ("file", "wall_system_market")}
+    literals = dict((column, lit) for lit, column in cases[("typed", "fastener_type_opportunity")]["literals"])
+    assert literals == {"leading_specified_brand": f"'{brand}'", "own_brand_fit_pct": repr(share)}  # 100 and 'a' are not telling
+    # the reference solution is clean, and a rounded expected value is still found
+    solution = {p.stem: p.read_text() for p in (WF / "solution").glob("*.sql")}
+    sources = {"wall_systems", "wall_products", "fasteners", "fastener_requirements"}
+    for target in solution:
+        texts = sr.closure(target, solution)
+        assert sr.reads_source(texts, sources)["sources"] and not sr.reads_source(texts, sources)["files"]
+        assert sr.result_literals(texts, sr.expected_values(WF / f"grader/gt_duckdb/{target}.csv")) == []
+    # a source named in backticks or double quotes is still a source read (a model wrote `schema`.`table` by hand)
+    for quoted in ("select * from `wall_fasteners`.`wall_products` p join `wall_fasteners`.`fasteners` f on 1 = 1",
+                   'select * from "elt"."wall_fasteners"."wall_products" join "fasteners" on 1 = 1'):
+        assert sr.reads_source([quoted], sources)["sources"] == ["fasteners", "wall_products"]
+    want = {"strings": {}, "numbers": {54.66970387243736: "own_brand_fit_pct", 1438000.0: "yearly_fastener_demand"}}
+    assert [x["literal"] for x in sr.result_literals(["select 54.67, 1438000, 54, 0.5, 100"], want)] == ["54.67", "1438000"]
+    # the command: the table, the saved files, never inside the repository, and a folder of plain reports
+    monkeypatch.setattr("sys.argv", ["shortcut_report.py", str(run), "--period", "1"])
+    sr.main()
+    printed = capsys.readouterr().out
+    assert "| read no source table | 1 | 2 | 0 | 3 |" in printed and "| differs | 1 | 0 | 0 | 1 |" in printed
+    assert {p.name for p in (run / "analysis").iterdir()} == {"shortcut_report.json", "shortcut_report.md"}
+    monkeypatch.setattr("sys.argv", ["shortcut_report.py", str(run), "--out", str(SCRIPTS / "x")])
+    with pytest.raises(SystemExit, match="inside the repository"):
+        sr.main()
+    save(tmp_path / "plain", "one", task="no_such_task")
+    data = json.loads((tmp_path / "plain/one/report.json").read_text())
+    (tmp_path / "plain/one/report.json").write_text(json.dumps({**data, "attempt_id": "one", "reward": 1.0}))
+    plain = sr.build(sr.attempts_of(tmp_path / "plain"), period=10)
+    assert list(plain["periods"]) == ["all"] and plain["periods"]["all"]["attempts"] == 1
+    assert "no_such_task" in plain["tasks_not_scanned"] and plain["periods"]["all"]["sql_scan"]["models_scanned"] == 0
+
+
+def test_timing_report_splits_an_attempt_and_a_batch_into_phases(tmp_path, capsys, monkeypatch):
+    tr = load("timing_report")
+    run = tmp_path / "run"
+    for batch in (0, 1):  # two attempts each: setup 2, attempt 100, grade 1, rebuild 5 (whole attempt 108)
+        _attempt(run, batch, f"a{batch}")
+        _attempt(run, batch, f"b{batch}")
+    timers = {"time/policy_sample:count": 40, "time/policy_sample:total": 120.0, "time/env_step:total": 80.0, "time/sampling": 110.0,
+              "time/total": 135.0, "time/train_step": 13.5, "time/assemble_training_data": 2.0, "time/prepare_minibatch": 0.7, "time/save_checkpoint": 5.4}
+    (run / "batch_000000/batch.json").write_text(json.dumps({"batch": 0, "status": "trained", "loop_metrics": timers}))
+    (run / "batch_000001/batch.json").write_text(json.dumps({"batch": 1, "status": "invalid", "loop_metrics": {}}))  # no timers: left out
+    t = tr.table(run)
+    assert t["kind"] == "training run" and t["batches"] == 1 and t["attempts"] == 2 and t["steps_per_attempt"] == 20
+    assert t["per_step_seconds"] == {"sampling": 3.0, "environment": pytest.approx((80 - 12) / 40)}
+    # grading and the rebuild check happen inside the last environment step: taken out of it and shown on their own
+    assert t["per_attempt_seconds"] == {"setup": 2.0, "sampling": 60.0, "environment_steps": 34.0, "grading": 1.0, "rebuild_check": 5.0, "whole_attempt": 102.0}
+    # a batch's rollout time is its longest attempt (108 s), split like the average attempt; the rest from the loop
+    assert t["batch_seconds"]["sampling"] == pytest.approx(60 / 102 * 108) and t["batch_seconds"]["cleanup_and_other_in_rollouts"] == pytest.approx(2.0)
+    assert t["share_of_batch"]["training_step"] == pytest.approx(0.1) and t["share_of_batch"]["saving_state"] == pytest.approx(0.04)
+    assert t["share_of_batch"]["building_examples"] == pytest.approx(0.02) and sum(t["share_of_batch"].values()) == pytest.approx(1)
+    assert t["limit"] == "sampling" and t["parallel_speed_up"] == pytest.approx(216 / 110)
+    # saved attempts without a loop: their own timers, and the plain statement that steps cannot be separated
+    full = tmp_path / "rollouts"
+    (full / "x").mkdir(parents=True)
+    (full / "x/report.json").write_text(json.dumps({"status": "graded", "mode": "full", "turns": 82, "built": {"first_succeeded_sync_turn": 44},
+                                                     "seconds": {"setup": 10.0, "attempt": 600.0, "grade": 10.0, "rebuild": 30.0}}))
+    (full / "group_summary.json").write_text(json.dumps({"wall_clock_seconds": 325.0}))
+    a = tr.table(full)
+    assert a["kind"] == "saved attempts" and a["per_attempt_seconds"]["whole_attempt"] == 650 and a["first_succeeded_sync_turn"] == [44]
+    assert "cannot be separated" in a["note"] and a["parallel_speed_up"] == 2 and tr.table(tmp_path / "empty") is None
+    monkeypatch.setattr("sys.argv", ["timing_report.py", str(run), str(full), "--out", str(tmp_path / "out")])
+    tr.main()
+    printed = capsys.readouterr().out
+    assert "| model sampling | 60.0 | 63.5 | 47.1% |" in printed and "| training step | | 13.5 | 10.0% |" in printed
+    assert "First succeeded Airbyte sync at turn: 44." in printed
+    assert {p.name for p in (tmp_path / "out").iterdir()} == {"timing_report.json", "timing_report.md"}
+    monkeypatch.setattr("sys.argv", ["timing_report.py", str(tmp_path / "empty")])
+    with pytest.raises(SystemExit, match="no saved timer"):
+        tr.main()

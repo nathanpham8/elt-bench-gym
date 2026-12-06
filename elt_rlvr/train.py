@@ -168,6 +168,7 @@ def invalidate(index: int, env, error: Exception) -> dict:
     else:  # raised by the loop's own rollout code, outside the attempt's turns
         reason = f"rollout: {type(error).__name__}: {error}"
     attempt.abort(reason)  # does nothing if the attempt already has a report
+    getattr(env, "release", lambda: None)()  # full mode, one at a time: the next attempt of the group may start
     report = attempt.report or {}
     usage = dict(getattr(env, "usage", None) or {"turns": 0, "prompt_tokens": 0, "sampled_tokens": 0})
     return {"index": index, "attempt_id": report.get("attempt_id"),

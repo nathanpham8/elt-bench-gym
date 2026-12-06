@@ -311,6 +311,73 @@ class NotStarted(types.Env):
         raise InvalidAttempt(self.attempt.report)
 
 
+_FULL_TURN: dict = {}  # event loop -> the one lock every full-mode attempt of the process takes its turn on
+
+
+def full_mode_turn() -> asyncio.Lock:
+    """One lock for the running event loop, shared by every group: with several groups in a batch the attempts of
+    different groups must not overlap either."""
+    loop = asyncio.get_running_loop()
+    if loop not in _FULL_TURN:
+        _FULL_TURN.clear()  # an earlier loop is over
+        _FULL_TURN[loop] = asyncio.Lock()
+    return _FULL_TURN[loop]
+
+
+class OneAtATime(types.Env):
+    """A full-mode attempt in a group of more than one. Full mode tells an attempt's Airbyte resources apart by "new
+    since the snapshot", so two full-mode attempts must never be under way together. This environment starts its
+    attempt only when its turn comes (one lock for the whole process), and gives the turn on when the attempt has ended:
+    its last step, a failure, or `release`. Nothing else differs from the environment build_env makes."""
+
+    def __init__(self, attempt: Attempt, renderer: Renderer, limits: Limits, turn: asyncio.Lock):
+        self.attempt, self.renderer, self._limits, self._turn = attempt, renderer, limits, turn
+        self._inner: EltEnv | None = None
+        self._holds = False
+        self._waiting = SimpleNamespace(attempt=attempt, history=[], initial_messages=[])
+
+    @property
+    def message_env(self):
+        return self._inner.message_env if self._inner is not None else self._waiting
+
+    @property
+    def usage(self) -> dict:
+        return self._inner.usage if self._inner is not None else {"turns": 0, "prompt_tokens": 0, "sampled_tokens": 0}
+
+    def release(self) -> None:
+        """Give the turn on. Safe to repeat. Whoever ends this attempt from outside (a failed rollout) calls it
+        after freeing what the attempt holds."""
+        if self._holds:
+            self._holds = False
+            self._turn.release()
+
+    def _end(self, error: BaseException) -> None:
+        self.attempt.abort(f"rollout: {type(error).__name__}: {error}")  # does nothing if it already has a report
+        self.release()
+
+    async def initial_observation(self):
+        await self._turn.acquire()
+        self._holds = True
+        try:
+            if not await asyncio.to_thread(self.attempt.start):
+                raise InvalidAttempt(self.attempt.report)
+            self._inner = build_env(self.attempt, self.renderer, self._limits)
+            return await self._inner.initial_observation()
+        except BaseException as e:
+            self._end(e)
+            raise
+
+    async def step(self, action, *, extra=None):
+        try:
+            result = await self._inner.step(action, extra=extra)
+        except BaseException as e:
+            self._end(e)
+            raise
+        if result.episode_done:  # graded and freed inside the step
+            self.release()
+        return result
+
+
 class EltEnvGroupBuilder(types.EnvGroupBuilder):
     """A group of attempts at one task, for the training loop. Holds only settings, so it can be pickled; the
     warehouse areas and containers are made in make_envs and always freed in cleanup."""
@@ -319,18 +386,16 @@ class EltEnvGroupBuilder(types.EnvGroupBuilder):
                  model_name: str = MODEL, renderer_name: str = RENDERER, limits: Limits = Limits(),
                  runs: str = str(REPO / "runs"), rebuild: bool = True, isolation: str = DEFAULT_ISOLATION,
                  agent_password_key: str | None = None, settings: RewardSettings = DEFAULT):
-        if mode == "full" and group_size > 1:
-            # full mode tells an attempt's Airbyte resources apart by "new since the snapshot": one attempt at a time
-            raise NotImplementedError("full-mode attempts run one at a time for now")
         self.task_name, self.group_size, self.kind, self.mode = task_name, group_size, kind, mode
         self.model_name, self.renderer_name, self.limits = model_name, renderer_name, limits
         self.runs, self.rebuild, self.settings = runs, rebuild, settings  # settings: what the reward is computed with
         self.isolation, self.agent_password_key = isolation, agent_password_key  # Snowflake only (settings.ISOLATION)
         self._attempts: list[Attempt] = []  # the group made last
         self._made: list[Attempt] = []  # every attempt this builder started (a retry strategy calls make_envs again)
+        self._envs: list[OneAtATime] = []  # full mode, a group of more than one: the environments that take turns
 
     def __getstate__(self):
-        return {**self.__dict__, "_attempts": [], "_made": []}
+        return {**self.__dict__, "_attempts": [], "_made": [], "_envs": []}
 
     async def make_envs(self) -> Sequence[types.Env]:
         from tinker_cookbook import tokenizer_utils
@@ -341,6 +406,11 @@ class EltEnvGroupBuilder(types.EnvGroupBuilder):
         self._attempts = [Attempt(task, dest, sandbox, mode=self.mode, settings=self.settings, rebuild=self.rebuild, log=log)
                           for _ in range(self.group_size)]
         self._made.extend(self._attempts)
+        if self.mode == "full" and self.group_size > 1:
+            # full-mode attempts run one at a time: each starts when the one before it has been graded and freed
+            turn = full_mode_turn()
+            self._envs = [OneAtATime(a, renderer, self.limits, turn) for a in self._attempts]
+            return self._envs
         started = await asyncio.gather(*(asyncio.to_thread(a.start) for a in self._attempts))
         # an attempt that could not be started is invalid on its own; the group keeps its size and its order
         return [build_env(a, renderer, self.limits) if ok else NotStarted(a) for a, ok in zip(self._attempts, started)]
@@ -348,6 +418,8 @@ class EltEnvGroupBuilder(types.EnvGroupBuilder):
     async def cleanup(self) -> None:
         """Free whatever an unfinished attempt still holds (a crash, a dropped rollout). Safe to repeat."""
         await asyncio.gather(*(asyncio.to_thread(a.abort) for a in self._made))
+        for env in self._envs:
+            env.release()
 
     def logging_tags(self) -> list[str]:
         return ["elt", self.task_name, self.mode]

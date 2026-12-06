@@ -28,7 +28,7 @@ ELT-Bench commit 3b068d5. Airbyte 1.5.1. Snowflake trial account created 2026-11
     | Version | Full match | Columns matched |
     |---|---|---|
     | Correct SQL | yes | 8/8 |
-    | Different reading of one column (max salary from employees, not the position record) | yes | 8/8 |
+    | A different reading of one column's description that gives the same values on this data | yes | 8/8 |
     | Percentage as a fraction | no | 7/8 |
     | Correct keys, every other column a constant | no | 1/8 (the key) |
     | Answer key typed in as literals, no source table read | yes | 8/8 |
@@ -45,7 +45,8 @@ ELT-Bench commit 3b068d5. Airbyte 1.5.1. Snowflake trial account created 2026-11
 
 ## Open items
 
-- Setup scripts still hard-code my Snowflake account name. Make it a setting before submission.
+- Setup scripts still hard-code my Snowflake account name. Make it a setting before submission. (Closed
+  2026-12-03: `scripts/setup/save_tokens.sh` asks for it, and no file in the working tree holds it.)
 - Decide where solutions for official tasks live. The lab does not publish reference SQL so that solutions do not leak. My hand-built solution is kept out of this repo for now.
 
 ## Model screen: rule written before results
@@ -58,7 +59,7 @@ Qwen3.6-35B-A3B FAILED screen v1 under the rule as written. One-shot SQL screen,
 
 Why v1 was a weak stand-in for the real task:
 
-- Blind prompt. The source schemas list column names and descriptions but no types or values. Salary is text such as US$57,500.00. Four of the five positions SQL errors were that cast. An agent with tools could look.
+- Blind prompt. The source schemas list column names and descriptions but no types or values. One numeric source column is stored as formatted text. Four of the five positions SQL errors were that cast. An agent with tools could look.
 - The 16,384-token cap with heavy thinking. Six of 16 answers were still thinking when cut off and counted as not run. If all six had run, the total would have been 9 of 16 and the verdict would have flipped. The cap was set before results and was not changed afterwards.
 
 Finding: per-turn thinking length must be controlled in real attempts. One turn used 12,000 tokens on average and hit the cap in 6 of 16 answers. With a 64K context, a few such turns would fill the window before a multi-turn attempt ends, so a cap per turn, a lower thinking setting, or thinking off is a design requirement of the environment, not a detail.
@@ -327,7 +328,7 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
   rebuild 48 s. Tinker's own bill was not checked.
 - Reply errors: 0 malformed tool calls, 0 unparseable replies, 0 truncated replies.
 - What it did: read the task files one per turn (7 turns), checked the tools, queried Snowflake from Python to list
-  tables and sample rows, saw that salaries are stored as formatted text, wrote dbt_project.yml and a profiles.yml in
+  tables and sample rows, saw that one numeric column is stored as formatted text, wrote dbt_project.yml and a profiles.yml in
   its home folder, wrote both models, ran dbt, queried the results.
 - Where it struggled: `dbt init` is interactive and failed, so it wrote the project by hand; it put Jinja into a
   schema.yml, which broke dbt's parsing until it deleted the file; it rewrote positions.sql three times and
@@ -726,3 +727,29 @@ on human_resources, 8 on wall_fasteners). The default stays the column rule.
   9%. The full-mode rollout saved no per-step timer.
 - Limits: one training run, one task, one seed; the control is on the training task. Nothing here is a held-out
   result.
+
+### Final checks: full-mode training, a second official task, reruns (2026-12-06)
+- A training step on full-mode attempts. Expected the training command to take full mode. Saw: it had no option for
+  it, and the group builder refused a full-mode group above one attempt. Changed: `--mode full`, and the attempts of
+  a full-mode group now run one after another (`OneAtATime`, one lock for the process), because full mode tells an
+  attempt's Airbyte resources apart by "new since its snapshot". Ran: human_resources, base model, a group of 4,
+  100-turn cap. Rewards -0.1, 0.2, 1.0, -0.1 (load 0, 1, 1, 0; transform 0, 0, 1, 0). The optimizer step ran; KL
+  and mismatch between sampler and trainer 0. 49 minutes, $2.06. Three of the four ran out of context.
+- A second official task, full mode: amplitude, the smallest task with a source kind human_resources lacks
+  (ELT-Bench's own API connector; 2 source tables, 16 rows, 3 target tables). One attempt, base model, 100-turn cap:
+  load 1.0, transform 0.695, reward 0.787, submitted at turn 88, $0.27. ELT-Bench's two official commands, run on
+  the same database before it was dropped: Stage 1 passes (2 of 2 tables identical), Stage 2 matches 2 of 3 tables,
+  the same two we count as full matches. A task with the API connector stays in Airbyte's default workspace; the
+  attempt's 2 sources, 1 destination and 2 connections were told apart and removed.
+- Expected the rebuild check to run there. Saw `failed_on_our_side`: in full mode it reruns the project on a clone
+  of the task's template, and only human_resources has one. Changed: a task without a template now reports "not
+  run" with that reason. The check still cannot run in full mode on a task without a template.
+- Reruns on the current code, against the text. Same: the audit table (all 14 rows, Snowflake rows included), the
+  sensitivity table, the run analysis, the rebuild check on the 42 saved model attempts (34 same, 4 project_error,
+  4 differs), the independent check and the rule check. Different by run, as already described: the two tie-break
+  mutants whose result depends on row order. This time both were caught in the credit comparison (31 of 36 tied
+  mutants move, where the Dec 4 run had 29 of 34) and one in the reward evidence (72 of 79 at 0 under pass/fail).
+- The shortcut and timing tools are now `scripts/shortcut_report.py` and `scripts/timing_report.py`, with tests.
+  Both reproduce the figures above from the saved run. One count needed a rule: "wrote to the warehouse outside
+  dbt" counts only commands that name a warehouse client, so a search for the words in a log file is not counted.
+  SQL written to a file and run by a later command is not seen by that count.
