@@ -111,8 +111,12 @@ def find_project(workspace: Path) -> str | None:
 class Attempt:
     def __init__(self, task: Task, dest: Destination, sandbox, *, mode: str = "transform_only",
                  settings: RewardSettings = DEFAULT, rebuild: bool = True, log: Path | None = None,
-                 keep_loaded: bool = False):
+                 keep_loaded: bool = False, progress_check: bool = True):
         self.task, self.dest, self.sandbox, self.mode = task, dest, sandbox, mode
+        # After every turn the target tables are compared with the answer key, to record the first turn at which
+        # each was correct. Recorded only, never scored. On Snowflake it opens a connection per turn (seconds);
+        # off, the comparison is skipped and the report says the record was not taken.
+        self.progress_check = progress_check
         # full mode: an attempt that loaded every source table identically and tripped no gate leaves its database
         # behind under another name (dest.keep), to build a transform-only template from. Never changes the reward.
         self.keep_loaded = keep_loaded
@@ -163,13 +167,14 @@ class Attempt:
         and never allowed to disturb the attempt: any failure here is only counted."""
         if self.area is None or self.finished:
             return
-        try:
-            for model, correct in self.grader.progress(self.task, self.area, self._seen).items():
-                if correct and self.first_correct_turn[model] is None:
-                    self.first_correct_turn[model] = turn
-        except Exception:  # noqa: BLE001
-            self.progress_errors += 1
-        if self.full is not None:
+        if self.progress_check:
+            try:
+                for model, correct in self.grader.progress(self.task, self.area, self._seen).items():
+                    if correct and self.first_correct_turn[model] is None:
+                        self.first_correct_turn[model] = turn
+            except Exception:  # noqa: BLE001
+                self.progress_errors += 1
+        if self.full is not None:  # not part of the switch: the load score reads what this remembers
             try:  # also keeps Airbyte's record of the attempt's syncs, should it delete its resources later
                 if self.full.progress(self.area) and self.first_succeeded_sync_turn is None:
                     self.first_succeeded_sync_turn = turn
@@ -289,13 +294,17 @@ class Attempt:
         for model, table in report["tables"].items():  # correct at the end but never seen correct after a turn
             if table.get("match") and table.get("status") == "ok" and firsts.get(model) is None and report["turns"]:
                 firsts[model] = report["turns"]
-        tracked = "turns" in outcome  # only a turn-by-turn attempt has turns to speak of
+        # only a turn-by-turn attempt has turns to speak of, and only if the tables were looked at after each turn
+        tracked = "turns" in outcome and self.progress_check
         report["built"] = {"first_correct_turn": firsts if tracked else None,
                            "last_table_first_correct_turn": (max(firsts.values()) if tracked and all(
                                v is not None for v in firsts.values()) else None),
                            "progress_errors": self.progress_errors}
+        if not self.progress_check:
+            report["built"]["progress_record"] = "not taken (the per-turn check was off)"
         if self.full is not None:
-            report["built"]["first_succeeded_sync_turn"] = self.first_succeeded_sync_turn if tracked else None
+            report["built"]["first_succeeded_sync_turn"] = (self.first_succeeded_sync_turn if "turns" in outcome
+                                                            else None)
         report["seconds"] = {k: round(v, 3) for k, v in self.times.items()}
         left = self._free(keep=report if self._keeps(report) else None)
         if left:

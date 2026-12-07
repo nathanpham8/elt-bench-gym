@@ -11,6 +11,9 @@ rewards on an official task (2026-12-04), and a 30-batch run on the local task (
 beforehand, repeated once, each run checked with a control, plus one check on a task neither run trained on
 (2026-12-06: no detectable transfer). `docs/training.md` has the runs and says what they do and do not show.
 
+I used Claude Code to write and run the code. I directed the design and the analyses and made the decisions, and I
+can walk through any part of it.
+
 ## The three graded requirements
 
 Every command in this section runs on a stock ELT-Bench setup. It uses ELT-Bench's own Snowflake logins (the
@@ -115,8 +118,8 @@ No `python3.11` on the machine (Ubuntu 24.04 ships 3.12)? With [uv](https://docs
 line by `uv venv --python 3.11 .venv && uv pip install -p .venv -r requirements-local.txt`. The rest is the same.
 
 Tests that need credentials, Docker mode, the packages of `requirements-tinker.txt` or the optional Postgres
-requirements skip themselves: expect about 155 passed and 85 skipped, and with `--docker` about 166 passed and 74
-skipped. With `requirements-postgres.txt` installed and Docker running, the plain run is 182 passed and 70 skipped.
+requirements skip themselves: expect about 157 passed and 85 skipped, and with `--docker` about 168 passed and 74
+skipped. With `requirements-postgres.txt` installed and Docker running, the plain run is 184 passed and 70 skipped.
 
 What each mode proves:
 
@@ -234,7 +237,7 @@ The kept database is outside the names the sweeps remove (`ATTEMPT_*`), so it st
 was below 1, nothing is kept and the command says so: run it again. The template script refuses to replace a
 template that exists. Full mode needs no template.
 
-The whole test suite with credentials, on our own setup (both isolation modes, full mode, Docker): 307 tests in
+The whole test suite with credentials, on our own setup (both isolation modes, full mode, Docker): 309 tests in
 about 63 minutes (with `requirements-postgres.txt` installed too).
 
 ```bash
@@ -293,6 +296,16 @@ transformation score. Full: the attempt also configures Airbyte with Terraform a
 reference and were loaded by Airbyte. Changing a source, touching someone else's Airbyte resources, pointing Airbyte
 at a source the task does not list, forging Airbyte's columns, or loading a source table without Airbyte makes the
 reward 0. Full mode needs Airbyte and ELT-Bench's source services running (`scripts/up.sh`).
+
+## Known limits
+
+Checked on 2026-12-07 without a model: 99 of the 100 official tasks load (world_development_indicators has a
+`data_model.yaml` that is not valid YAML), and a full-mode dry run passes on 90 of them, fails on 6 and was not run
+on 3. Five fail because our S3 health check compares a multipart upload tag with an MD5, which rejects any file
+above 8 MB: codebase_community, donor, menu, music_platform_2, public_review_platform. bike_share_1 fails because
+the source fingerprint has a 120-second limit that very large Postgres tables exceed, and its query keeps running
+in Postgres after the limit; language_corpus, movie_platform and talkingdata were not run for the same reason, so
+avoid these four until that is fixed.
 
 ## Training (costs money)
 

@@ -385,8 +385,10 @@ class EltEnvGroupBuilder(types.EnvGroupBuilder):
     def __init__(self, task_name: str, group_size: int, *, kind: str = "snowflake", mode: str = "transform_only",
                  model_name: str = MODEL, renderer_name: str = RENDERER, limits: Limits = Limits(),
                  runs: str = str(REPO / "runs"), rebuild: bool = True, isolation: str = DEFAULT_ISOLATION,
-                 agent_password_key: str | None = None, settings: RewardSettings = DEFAULT):
+                 agent_password_key: str | None = None, settings: RewardSettings = DEFAULT,
+                 progress_check: bool = True):
         self.task_name, self.group_size, self.kind, self.mode = task_name, group_size, kind, mode
+        self.progress_check = progress_check  # the per-turn record of correct tables (episode.Attempt); never scored
         self.model_name, self.renderer_name, self.limits = model_name, renderer_name, limits
         self.runs, self.rebuild, self.settings = runs, rebuild, settings  # settings: what the reward is computed with
         self.isolation, self.agent_password_key = isolation, agent_password_key  # Snowflake only (settings.ISOLATION)
@@ -403,7 +405,8 @@ class EltEnvGroupBuilder(types.EnvGroupBuilder):
         task, dest, sandbox = backend(self.kind, self.task_name, self.mode, Path(self.runs),
                                       isolation=self.isolation, agent_password_key=self.agent_password_key)
         log = Path(self.runs) / "run_log.jsonl"
-        self._attempts = [Attempt(task, dest, sandbox, mode=self.mode, settings=self.settings, rebuild=self.rebuild, log=log)
+        self._attempts = [Attempt(task, dest, sandbox, mode=self.mode, settings=self.settings, rebuild=self.rebuild,
+                                  log=log, progress_check=self.progress_check)
                           for _ in range(self.group_size)]
         self._made.extend(self._attempts)
         if self.mode == "full" and self.group_size > 1:

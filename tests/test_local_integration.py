@@ -67,3 +67,34 @@ def test_container_cannot_reach_the_answer_key_or_the_network(request, tmp_path)
     assert "grading ['elt.duckdb']" in out
     sandbox.stop(area)
     dest.drop(area)
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_the_per_turn_progress_record_is_optional_and_never_changes_the_reward(check, tmp_path):
+    """After each turn the target tables are compared with the answer key, only to record the first turn at which
+    each was correct. On (the default): the record is in the report. Off: the comparison is never made, the report
+    says the record was not taken, and the reward is the same."""
+    from elt_rlvr.backends import backend
+    from elt_rlvr.episode import Attempt
+    from elt_rlvr.scripted import act_for
+
+    task, dest, sandbox = backend("local", "wall_fasteners", "transform_only", tmp_path)
+    attempt = Attempt(task, dest, sandbox, progress_check=check)
+    assert attempt.progress_check is check and Attempt(task, dest, sandbox).progress_check is True  # on by default
+    compared, compare = [], attempt.grader.progress
+    attempt.grader.progress = lambda *a: compared.append(1) or compare(*a)
+    assert attempt.start()
+    attempt.progress(1)  # a turn that built nothing
+    outcome = act_for("oracle")(attempt.area, sandbox)
+    attempt.progress(2)  # the turn that built both tables
+    report = attempt.finish({**outcome, "turns": 2})
+    assert report["status"] == "graded" and report["reward"] == 1 and report["turns"] == 2
+    built = report["built"]
+    if check:
+        assert len(compared) == 2 and "progress_record" not in built
+        assert built["first_correct_turn"] == {"wall_system_market": 2, "fastener_type_opportunity": 2}
+        assert built["last_table_first_correct_turn"] == 2
+    else:
+        assert compared == [] and built["progress_record"].startswith("not taken")
+        assert built["first_correct_turn"] is None and built["last_table_first_correct_turn"] is None
+    assert built["progress_errors"] == 0

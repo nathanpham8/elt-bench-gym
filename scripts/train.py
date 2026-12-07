@@ -95,6 +95,10 @@ def main() -> int:
     ap.add_argument("--cell-credit", action="store_true",
                     help="train on the cell rule for partial credit instead of the column rule (every report holds "
                          "the reward under both)")
+    ap.add_argument("--no-progress-check", action="store_true",
+                    help="do not compare the target tables with the answer key after every turn. That check only "
+                         "records the first turn at which each table was correct and is never scored; on Snowflake "
+                         "it costs seconds per turn. Reports then say the record was not taken")
     ap.add_argument("--skip-constant-groups", action="store_true",
                     help="leave a group whose valid attempts all got the same reward out of training: no training "
                          "pass and no training cost for it (its advantages are all 0)")
@@ -122,6 +126,7 @@ def main() -> int:
         max_training_dollars=args.max_training_dollars or None, max_group_dollars=args.max_group_dollars or None,
         max_run_dollars=args.max_run_dollars or None, min_valid_attempts=args.min_valid_attempts,
         save_every=args.save_every, cell_credit=args.cell_credit, skip_constant_groups=args.skip_constant_groups,
+        progress_check=not args.no_progress_check,
         stop_after_solved_batches=args.stop_after_solved_batches or None, print_rollouts=args.print_rollouts)
     if args.stand_in and args.task != "wall_fasteners":
         ap.error("--stand-in has written replies for wall_fasteners only")

@@ -103,6 +103,10 @@ async def main() -> int:
                     help="--mode full only: if the load score is 1 and no gate fired, keep the attempt's database "
                          "as ELT_KEPT_<attempt id> instead of dropping it, to make a transform-only template from "
                          "(scripts/setup/make_snowflake_template.py <task> --from ELT_KEPT_<attempt id>)")
+    ap.add_argument("--no-progress-check", action="store_true",
+                    help="do not compare the target tables with the answer key after every turn. That check only "
+                         "records the first turn at which each table was correct and is never scored; on Snowflake "
+                         "it costs seconds per turn. Reports then say the record was not taken")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     if args.keep_loaded_database and (args.mode != "full" or args.backend != "snowflake"):
@@ -118,7 +122,7 @@ async def main() -> int:
     task, dest, sandbox = backend(args.backend, args.task, args.mode, args.runs, isolation=args.isolation,
                                   agent_password_key=args.agent_password_key)
     attempt = Attempt(task, dest, sandbox, mode=args.mode, log=None if args.dry_run else args.runs / "run_log.jsonl",
-                      keep_loaded=args.keep_loaded_database)
+                      keep_loaded=args.keep_loaded_database, progress_check=not args.no_progress_check)
     if not attempt.start():
         print("INVALID before the first turn:", attempt.report["invalid_reason"])
         return 2

@@ -296,7 +296,11 @@ checkpoint every 5 batches, constant groups skipped. 30 batches, 240 valid attem
   values as literals (a lookup typed into the model). Nothing of ours would have stopped that one.
 - Where the time went (`scripts/timing_report.py <run folder>`): 71% of a batch is model sampling (3.5 seconds per
   step), 22% the tools, 2% the training step. On Snowflake (the 80-turn batch above) the tools lead with 48%,
-  sampling is 35% and the rebuild check 9%.
+  sampling is 35% and the rebuild check 9%. Measured again on 2026-12-07 with no model (a group of 8 attempts on
+  human_resources, transform-only, each 40 turns of a command that does nothing): a step takes 1.54 seconds with the
+  per-turn progress check and 0.44 seconds without it (`--no-progress-check`). That check only records the first
+  turn at which each target table was correct and is never scored; a report made without it says the record was not
+  taken.
 
 What this shows: on the task it trained on, the final weights score higher than the base weights. What it does not
 show: anything on another task. The run was repeated once (next section).

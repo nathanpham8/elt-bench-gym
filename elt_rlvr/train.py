@@ -95,6 +95,9 @@ class Run:
     # starts from the last trained batch (the cookbook's rolling checkpoint)
     save_every: int = 1
     cell_credit: bool = False  # the reward trained on: partial credit by cells instead of by columns (settings.py)
+    # the per-turn record of the first turn at which each target table was correct (episode.Attempt). Recorded only,
+    # never scored. Off saves a Snowflake connection per turn; reports then say the record was not taken
+    progress_check: bool = True
     # a group whose valid attempts all got the same reward is not trained on (every advantage is 0): no training
     # pass, no training cost. Not counted as a skipped batch
     skip_constant_groups: bool = False
@@ -372,7 +375,8 @@ class EltDataset(types.RLDataset):
                                      isolation=s.isolation, agent_password_key=s.agent_password_key,
                                      batch=index, group=g, max_training_dollars=s.max_training_dollars,
                                      max_group_dollars=s.max_group_dollars, skip_constant=s.skip_constant_groups,
-                                     settings=RewardSettings(cell_credit=s.cell_credit))
+                                     settings=RewardSettings(cell_credit=s.cell_credit),
+                                     progress_check=s.progress_check)
                 for g in range(s.groups_per_batch)]
 
 
@@ -396,6 +400,7 @@ class EltDatasetBuilder(types.RLDatasetBuilder):
     max_run_dollars: float | None = None
     max_skipped_batches: int = 3
     cell_credit: bool = False
+    progress_check: bool = True
     skip_constant_groups: bool = False
     stop_after_solved_batches: int | None = None
     model_name: str = MODEL
@@ -430,6 +435,7 @@ def config(run: Run, scripted_policy: bool = False) -> cookbook.Config:
         batches=run.batches, max_turns=run.max_turns, wall_clock_seconds=run.wall_clock_minutes * 60,
         max_training_dollars=run.max_training_dollars, max_group_dollars=run.max_group_dollars,
         max_run_dollars=run.max_run_dollars, max_skipped_batches=run.max_skipped_batches, cell_credit=run.cell_credit,
+        progress_check=run.progress_check,
         skip_constant_groups=run.skip_constant_groups, stop_after_solved_batches=run.stop_after_solved_batches)
     made = cookbook.Config(
         learning_rate=run.learning_rate, dataset_builder=builder, model_name=MODEL, renderer_name=RENDERER,

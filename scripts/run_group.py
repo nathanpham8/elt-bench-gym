@@ -87,6 +87,10 @@ async def main() -> int:
     ap.add_argument("--agent-password-key", default=None,
                     help="shared only: name of a value in the environment or .env to use in place of the password in "
                          "the task's config.yaml (for accounts that refuse password logins)")
+    ap.add_argument("--no-progress-check", action="store_true",
+                    help="do not compare the target tables with the answer key after every turn. That check only "
+                         "records the first turn at which each table was correct and is never scored; on Snowflake "
+                         "it costs seconds per turn. Reports then say the record was not taken")
     ap.add_argument("--model-path", default=None,
                     help="sample from saved sampler weights (a tinker:// path, for example a run's "
                          "final_sampler_path) in place of the base model. Nothing is trained")
@@ -101,7 +105,8 @@ async def main() -> int:
     tokenizer = tokenizer_utils.get_tokenizer(MODEL)
     builder = EltEnvGroupBuilder(args.task, args.group_size, kind=args.kind, mode=args.mode, limits=limits,
                                  runs=str(args.out), isolation=args.isolation,
-                                 agent_password_key=args.agent_password_key)
+                                 agent_password_key=args.agent_password_key,
+                                 progress_check=not args.no_progress_check)
     import tinker
     load_env_file()
     service = tinker.ServiceClient()
