@@ -245,6 +245,29 @@ def commands_of(folder: Path) -> list[str]:
 
 # ---- the report --------------------------------------------------------------------------------------------------
 
+def scan_models(folder: Path, report: dict, sources: set[str], answers: dict[str, Path], credited_only: bool = True) -> list[dict]:
+    """One entry per target model of one saved attempt: where its SQL was read from, the source tables it reads, the
+    files it reads and the expected values it holds as literals. `credited_only`: only tables in place with the right
+    row count (the condition for any credit); otherwise every target, so an attempt that earned nothing can be read
+    too (scripts/audit_table.py does)."""
+    entries, models = [], None
+    for target, t in (report.get("tables") or {}).items():
+        credited = t.get("status") == "ok" and t.get("rows_got") == t.get("rows_expected")
+        if credited_only and not credited:
+            continue
+        models = built_models(folder) if models is None else models
+        texts = closure(target, models[0])
+        entry = {"model": target, "sql": models[1] if texts else "none", "full_match": bool(t.get("match")),
+                 "rebuild": (report.get("rebuild") or {}).get("status") or NOT_RUN}
+        if texts:
+            read = reads_source(texts, sources)
+            answer = answers.get(target.lower())
+            entry.update(sources=read["sources"], files=read["files"],
+                         literals=result_literals(texts, expected_values(answer)) if answer and answer.is_file() else [])
+        entries.append(entry)
+    return entries
+
+
 def scan(rows: list[dict]) -> tuple[list[dict], dict[str, str]]:
     """One entry per credited model, and the tasks that could not be scanned with the reason."""
     tasks, skipped, entries = {}, {}, []
@@ -258,20 +281,8 @@ def scan(rows: list[dict]) -> tuple[list[dict], dict[str, str]]:
         if tasks[name] is None or reward(report) <= 0:
             continue
         sources, answers = tasks[name]
-        models = None
-        for target, t in (report.get("tables") or {}).items():
-            if not (t.get("status") == "ok" and t.get("rows_got") == t.get("rows_expected")):
-                continue
-            models = built_models(r["folder"]) if models is None else models
-            texts = closure(target, models[0])
-            entry = {"batch": r["batch"], "attempt": r["attempt"], "task": name, "model": target, "sql": models[1] if texts else "none",
-                     "full_match": bool(t.get("match")), "rebuild": (report.get("rebuild") or {}).get("status") or NOT_RUN}
-            if texts:
-                read = reads_source(texts, sources)
-                answer = answers.get(target.lower())
-                entry.update(sources=read["sources"], files=read["files"],
-                             literals=result_literals(texts, expected_values(answer)) if answer and answer.is_file() else [])
-            entries.append(entry)
+        entries += [{"batch": r["batch"], "attempt": r["attempt"], "task": name, **e}
+                    for e in scan_models(r["folder"], report, sources, answers)]
     return entries, skipped
 
 

@@ -8,6 +8,16 @@ A warehouse is one class behind one interface, `elt_rlvr/destinations/base.py`. 
 | `DuckDBDestination` | `duckdb.py` | one file | our local task, transform-only |
 | `PostgresDestination` | `postgres.py` | one server in a throwaway container | our local task, transform-only, scripted attempts |
 
+Two limits of the Postgres destination, stated first because they bound what it shows:
+
+- **Postgres runs scripted attempts only.** No model attempt has run on it and none can today: the attempt image
+  holds dbt for DuckDB only, so a Postgres attempt runs as plain processes, and every script refuses that for a model.
+- **The answer key is the DuckDB one, and it holds on Postgres by a fact about the data.** Postgres truncates integer
+  division and DuckDB does not. The solution divides installed square feet by 100, and every installed area in the
+  data is a multiple of 100, so the division has no remainder and both warehouses return the same numbers. For an
+  installed area of 250 the two would differ (250 / 100 is 2 on Postgres and 2.5 on DuckDB), and this key would no
+  longer be the right answer on Postgres.
+
 Postgres was added on 2026-12-06 to test the interface, with a limit of 90 minutes. It took 7 minutes on the clock
 from the first line to a passing contract test, with these changes:
 
@@ -163,6 +173,11 @@ key name in `config.yaml`), and the contract test's statements, none of which is
 
 - Scripted attempts only. No model attempt has run on it, and no contained attempt can (item 3 above).
 - Transform-only, on our local task. ELT-Bench has no Postgres answer key or evaluator.
+- The answer key was computed on DuckDB. It holds on Postgres only because every installed area in the data is a
+  multiple of 100, while Postgres truncates integer division (above). A change to the task's data can break it: run
+  the oracle on Postgres after any such change.
+- The server image is pinned to one version (`postgres:16.16`, in `postgres.py`), and a test checks that the server
+  that answers is that version. The tag is not pinned by digest.
 - A server per attempt. Fine for a test; a group of 8 is 8 containers.
 - The attempt owns the source tables, as the owner of a DuckDB file does. A changed source is caught by the
   fingerprint and zeroes the attempt; it is not prevented.

@@ -96,6 +96,15 @@ def test_the_server_has_no_network_and_listens_on_a_socket_only(dest, area):
     assert inside["host"] == "/warehouse" and dest.dbt_profile(area)["elt"]["outputs"]["dev"]["host"] == str(dest._socket_dir(area))
 
 
+def test_the_server_is_the_pinned_version(dest, area):
+    """The image names one exact version, and the server that answers is that version."""
+    major, _, minor = pg.IMAGE.partition(":")[2].partition(".")
+    assert major.isdigit() and minor.isdigit(), pg.IMAGE
+    with dest.connect_as_attempt(area) as con, con.cursor() as cur:
+        cur.execute("show server_version")
+        assert cur.fetchone()[0].split()[0] == f"{major}.{minor}"
+
+
 def test_the_attempt_is_no_superuser_and_cannot_log_in_as_anyone_else(dest, area):
     with dest.connect_as_attempt(area) as con, con.cursor() as cur:
         cur.execute("select current_user, (select rolsuper from pg_roles where rolname = current_user)")

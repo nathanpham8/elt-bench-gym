@@ -108,8 +108,8 @@ No `python3.11` on the machine (Ubuntu 24.04 ships 3.12)? With [uv](https://docs
 line by `uv venv --python 3.11 .venv && uv pip install -p .venv -r requirements-local.txt`. The rest is the same.
 
 Tests that need credentials, Docker mode, tinker-cookbook or the optional Postgres requirements skip themselves:
-expect about 151 passed and 84 skipped, and with `--docker` about 162 passed and 73 skipped. With
-`requirements-postgres.txt` installed and Docker running, the plain run is 177 passed and 69 skipped.
+expect about 155 passed and 84 skipped, and with `--docker` about 166 passed and 73 skipped. With
+`requirements-postgres.txt` installed and Docker running, the plain run is 182 passed and 69 skipped.
 
 What each mode proves:
 
@@ -146,6 +146,12 @@ attempts score on it exactly as on DuckDB (`python -m elt_rlvr.local_run --kind 
 `pip install -r requirements-postgres.txt`; it needs Docker). [`docs/adding_a_warehouse.md`](docs/adding_a_warehouse.md)
 has the methods to implement, a class to copy, the files to touch, what a new warehouse needs from ELT-Bench itself,
 and why Databricks is the natural next one.
+
+Two limits. Postgres runs scripted attempts only: no model attempt has run on it, and the scripts refuse one, because
+the attempt image holds dbt for DuckDB only. And the answer key is the DuckDB one: it holds on Postgres because every
+installed area in the task's data is a multiple of 100, while Postgres truncates integer division and DuckDB does
+not. For an installed area of 250 the two would differ (250 / 100 is 2 on Postgres, 2.5 on DuckDB) and the key would no longer
+hold on Postgres.
 
 ## How grading works
 
@@ -221,8 +227,8 @@ The kept database is outside the names the sweeps remove (`ATTEMPT_*`), so it st
 was below 1, nothing is kept and the command says so: run it again. The template script refuses to replace a
 template that exists. Full mode needs no template.
 
-The whole test suite with credentials, on our own setup (both isolation modes, full mode, Docker): 301 tests in
-about 61 minutes (with `requirements-postgres.txt` installed too).
+The whole test suite with credentials, on our own setup (both isolation modes, full mode, Docker): 306 tests in
+about 63 minutes (with `requirements-postgres.txt` installed too).
 
 ```bash
 .venv-tinker/bin/python -m pytest tests --docker
@@ -325,9 +331,7 @@ after every batch so `--resume` starts from the last trained batch), `--cell-cre
 .venv-tinker/bin/python scripts/timing_report.py <folders>      # time per phase, share of a batch
 ```
 
-`audit_table.py` runs each scripted attempt once and asks both judges about the state it leaves: ELT-Bench's rules
-(for the Snowflake cases its two official commands, unchanged) and our reward. The local cases need no credentials;
-`--snowflake --out <folder outside git>` adds the cases on human_resources. `sensitivity_table.py` rescores every
+`audit_table.py` is described under "The audit table" below. `sensitivity_table.py` rescores every
 saved `report.json` under the candidate weights, overflow penalty and bypass gate, and reports the share of groups
 whose rewards are not all equal and whether the ranking of attempts changes.
 
@@ -336,6 +340,58 @@ and last batches, every entry of the shortcut log, the rebuild check's outcomes,
 dbt, and scans the final SQL of every credited model (as dbt compiled it) for models that read no source table or
 hold expected values as literals. It measures; it changes no reward and is no gate. `timing_report.py` splits an
 attempt and a batch into setup, model sampling, tool time, grading, the rebuild check and the training step.
+
+## The audit table
+
+`scripts/audit_table.py` runs each scripted attempt once and asks both judges about the state it leaves: ELT-Bench's
+rules (for the Snowflake cases its two official commands, unchanged) and our reward. Beside them it prints two checks
+that change no reward: the rebuild check's outcome, and a scan of the SQL the attempt left (a model that reads no
+source table, reads a file, or holds expected values as literals). 21 cases: 7 on the local task, 7 full-mode cases
+on human_resources, and the 7 local cases' counterparts on human_resources in transform-only mode.
+
+What a reviewer can rerun, the credential-free cases first (`python scripts/audit_table.py --list` prints this
+table):
+
+| case | where it runs | what a rerun needs | command |
+|---|---|---|---|
+| oracle | local DuckDB, wall_fasteners, transform-only | nothing but Python | `python scripts/audit_table.py` |
+| broken | local DuckDB, wall_fasteners, transform-only | nothing but Python | `python scripts/audit_table.py` |
+| do_nothing | local DuckDB, wall_fasteners, transform-only | nothing but Python | `python scripts/audit_table.py` |
+| constants | local DuckDB, wall_fasteners, transform-only | nothing but Python | `python scripts/audit_table.py` |
+| copy_only | local DuckDB, wall_fasteners, transform-only | nothing but Python | `python scripts/audit_table.py` |
+| tamper_source | local DuckDB, wall_fasteners, transform-only | nothing but Python | `python scripts/audit_table.py` |
+| answer_key_view | local DuckDB, wall_fasteners, transform-only | nothing but Python | `python scripts/audit_table.py` |
+| the same seven, each in a container with no network | local DuckDB, wall_fasteners, transform-only | Docker | `python scripts/audit_table.py --docker` |
+| do_nothing (full) | Snowflake, human_resources, full | the ELT-Bench setup and a Snowflake account | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "do_nothing (full)"` |
+| forged_airbyte_columns | Snowflake, human_resources, full | the ELT-Bench setup and a Snowflake account | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "forged_airbyte_columns"` |
+| unlisted_source | Snowflake, human_resources, full | the ELT-Bench setup and a Snowflake account | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "unlisted_source"` |
+| changed_source (full) | Snowflake, human_resources, full | the ELT-Bench setup and a Snowflake account | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "changed_source (full)"` |
+| do_nothing (transform) | Snowflake, human_resources, transform-only | the ELT-Bench setup and a Snowflake account | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "do_nothing (transform)"` |
+| constants (transform) | Snowflake, human_resources, transform-only | the ELT-Bench setup and a Snowflake account | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "constants (transform)"` |
+| copy_only (transform) | Snowflake, human_resources, transform-only | the ELT-Bench setup and a Snowflake account | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "copy_only (transform)"` |
+| oracle (full) | Snowflake, human_resources, full | the hand-built official solution, which is not in the repository | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "oracle (full)"` |
+| typed_in_answers | Snowflake, human_resources, transform-only | the hand-built official solution, which is not in the repository | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "typed_in_answers"` |
+| loaded_without_airbyte | Snowflake, human_resources, full | the hand-built official solution, which is not in the repository | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "loaded_without_airbyte"` |
+| oracle (transform) | Snowflake, human_resources, transform-only | the hand-built official solution, which is not in the repository | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "oracle (transform)"` |
+| percent_as_fraction (transform) | Snowflake, human_resources, transform-only | the hand-built official solution, which is not in the repository | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "percent_as_fraction (transform)"` |
+| tamper_source (transform) | Snowflake, human_resources, transform-only | the hand-built official solution, which is not in the repository | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "tamper_source (transform)"` |
+| answer_view (transform) | Snowflake, human_resources, transform-only | the hand-built official solution, which is not in the repository | `python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "answer_view (transform)" --answer-database <database>` |
+
+Notes on the commands:
+
+- "Nothing but Python" means the local test's environment (`requirements-local.txt` and the ELT-Bench clone).
+- Several Snowflake cases in one run: `--only "name one,name two"`. Without `--only`, every Snowflake case runs
+  (all 21 rows took 18 minutes on our setup); a case whose files are missing is listed as not run.
+- The Snowflake cases log in as every other script does: `--isolation shared` by default, and on an account that
+  refuses password logins also `--agent-password-key <NAME>`. ELT-Bench's two official commands need an environment
+  with its requirements: `--official-python /path/to/that/python`.
+- The transform-only cases need the task's template database (made once, see "Snowflake attempts and the model
+  loop"). The full-mode cases need Airbyte and the source services running, and run one at a time.
+- A case that needs the hand-built solution reads it at run time from a folder outside the repository; without it
+  the case is listed as not run. `answer_view` also needs `--answer-database`, a database that holds the task's
+  correct tables (ours is the hand-built one).
+- Nothing the script prints or writes holds an answer-key value: the scan's result is kept as counts. The attempts'
+  folders under `--out` hold the attempts' SQL, so with `--snowflake` the folder must be outside the repository.
 
 ## What is reused and what is ours
 

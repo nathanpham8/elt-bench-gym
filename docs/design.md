@@ -114,6 +114,8 @@ Training, the offline container and the report scripts (built 2026-12-03 and 202
   Every report saves the reward under both rules (`reward_by_rule`). Comparison: `scripts/compare_credit.py`.
 - scripts/audit_table.py puts the scripted attempts in one table: ELT-Bench's verdict beside our reward. For the
   local cases ELT-Bench's two rules are applied to the same state, read by a plain query as its connectors read a
-  warehouse; for the Snowflake cases its two official commands run unchanged on the attempt's database.
+  warehouse; for the Snowflake cases its two official commands run unchanged on the attempt's database. Beside both verdicts
+  it prints the rebuild check's outcome and the SQL scan of `scripts/shortcut_report.py`, as counts. The local
+  transform cases have counterparts on human_resources, written as generic scripts (21 rows in all).
 - scripts/sensitivity_table.py rescores saved reports under the candidate weights, overflow penalty and bypass gate.
   A group is a folder with two or more attempts of one task and mode.

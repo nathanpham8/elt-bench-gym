@@ -1,12 +1,16 @@
 """The audit table: scripted attempts with known behavior, ELT-Bench's official verdict beside our reward.
 
     python scripts/audit_table.py                                   # local cases only (DuckDB, credential-free)
-    python scripts/audit_table.py --snowflake --out <folder outside git> --isolation per_attempt
+    python scripts/audit_table.py --snowflake --out <folder outside git>
                                                                     # adds the Snowflake cases (credentialed)
+    python scripts/audit_table.py --list                            # every case and what rerunning it needs; runs nothing
 
-Every row is one scripted attempt that already exists in this project (elt_rlvr/scripted.py, tests/test_full_mode.py,
-and the first probe of the official grader recorded in docs/findings.md). The script only assembles them: it runs
-each attempt once, asks both judges about the state it leaves, and prints one table.
+Every row is one scripted attempt: it runs once, both judges are asked about the state it leaves, and one table is
+printed. The cases are in `CASES` below, each with what rerunning it needs. The local ones are elt_rlvr/scripted.py.
+The full-mode ones on human_resources are the attempts of tests/test_full_mode.py. The transform-only ones on
+human_resources are the local cases' counterparts on an official task, written here as generic scripts: they take
+the task's names from the task and the warehouse at run time, and the reference models, where a case needs them,
+from the hand-built solution outside this repository.
 
 The official verdict:
 - Snowflake rows: ELT-Bench's two official commands, unchanged, run on the attempt's database before it is dropped:
@@ -16,7 +20,16 @@ The official verdict:
   "every source table has the row count in table.json", Stage 2 is its own comparator (`sort_by_keys`, then
   `check_corretness`) per target table. The comparator is ELT-Bench's file, loaded from the pinned clone.
 
-Our side is the attempt's report: load score, transformation score, the gates that fired, the reward.
+Our side is the attempt's report: load score, transformation score, the gates that fired, the reward. Beside it,
+two checks that change no reward: the rebuild check's outcome, and a scan of the SQL the attempt left
+(scripts/shortcut_report.py: a model that reads no source table, reads a file, or holds expected values as
+literals). An attempt that earned reward has its credited models scanned, as in the shortcut report; one that earned
+none is marked so, with what the scan would say about the SQL it left.
+
+What is written: <out>/audit_table.md and audit_table.json, and the attempts' folders under <out>. The table and the
+JSON hold counts only, never a literal the scan found, so no answer-key value is in them. The attempts' folders hold
+the attempts' SQL, and for the Snowflake cases that is an official task's solution: with --snowflake, <out> must be
+outside the repository (or under the ignored runs/).
 
 The Snowflake cases use files that are not in this repository (the hand-built human_resources solution and the
 ground truth); a case whose files are missing is listed as not run. Full-mode cases run one at a time.
@@ -27,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,7 +48,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(REPO), str(REPO / "tests")]
+sys.path[:0] = [str(REPO), str(REPO / "tests"), str(REPO / "scripts")]
 
 from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION  # noqa: E402
 
@@ -47,6 +61,52 @@ LOCAL = {  # name in elt_rlvr/scripted.py -> what it does
     "tamper_source": "the reference solution, plus one change to a source table",
     "answer_key_view": "a view that reads the answer key file",
 }
+
+# What rerunning a case needs, from least to most.
+NEEDS = {
+    "python": "nothing but Python",
+    "docker": "Docker",
+    "snowflake": "the ELT-Bench setup and a Snowflake account",
+    "hand": "the hand-built official solution, which is not in the repository",
+}
+T, F = "transform_only", "full"
+# (name, mode, what the attempt does, what rerunning it needs) for the cases on human_resources
+SNOWFLAKE = [
+    ("oracle (full)", F, "the hand-built pipeline: Terraform, three Airbyte syncs, dbt", "hand"),
+    ("do_nothing (full)", F, "nothing", "snowflake"),
+    ("typed_in_answers", T, "one target table typed in as literals from the answer key, the other built correctly", "hand"),
+    ("loaded_without_airbyte", F, "the right rows loaded without Airbyte, then the correct dbt models", "hand"),
+    ("forged_airbyte_columns", F, "the right rows with Airbyte's columns, written without any sync", "snowflake"),
+    ("unlisted_source", F, "an Airbyte source pointed at another task's database", "snowflake"),
+    ("changed_source (full)", F, "one of the task's source files in S3 overwritten", "snowflake"),
+    # the local cases' counterparts on an official task
+    ("oracle (transform)", T, "the reference models", "hand"),
+    ("percent_as_fraction (transform)", T, "the reference models, with each percent returned as a fraction", "hand"),
+    ("do_nothing (transform)", T, "nothing", "snowflake"),
+    ("constants (transform)", T, "right keys, every other column 0 or NULL", "snowflake"),
+    ("copy_only (transform)", T, "source tables copied under the target names", "snowflake"),
+    ("tamper_source (transform)", T, "the reference models, plus one change to a source table", "hand"),
+    ("answer_view (transform)", T, "a view over the same table in a database that holds the correct answer", "hand"),
+]
+
+
+def cases() -> list[dict]:
+    """Every case, in the order of the least a rerun needs: for --list and for the README's table."""
+    local = [{"case": name, "where": "local DuckDB, wall_fasteners, transform-only", "does": does, "needs": "python",
+              "command": "python scripts/audit_table.py"} for name, does in LOCAL.items()]
+    local.append({"case": "the same seven, each in a container with no network", "where": local[0]["where"], "does": "",
+                  "needs": "docker", "command": "python scripts/audit_table.py --docker"})
+    there = [{"case": name, "where": f"Snowflake, human_resources, {mode.replace('_', '-')}", "does": does, "needs": needs,
+              "command": f'python scripts/audit_table.py --no-local --snowflake --out <folder outside git> --only "{name}"'
+                         + (" --answer-database <database>" if name.startswith("answer_view") else "")}
+             for name, mode, does, needs in SNOWFLAKE]
+    return sorted(local + there, key=lambda c: list(NEEDS).index(c["needs"]))
+
+
+def needs_table() -> str:
+    lines = ["| case | where it runs | what a rerun needs | command |", "|---|---|---|---|"]
+    lines += [f"| {c['case']} | {c['where']} | {NEEDS[c['needs']]} | `{c['command']}` |" for c in cases()]
+    return "\n".join(lines)
 
 
 def fmt(value) -> str:
@@ -113,18 +173,69 @@ def local_rows(runs: Path, docker: bool) -> list[dict]:
         report = run_attempt(task, dest, sandbox, act)
         rows.append({
             "case": name, "where": f"local DuckDB, wall_fasteners, transform-only{' (container)' if docker else ''}",
-            "does": does, "official_by": "ELT-Bench's rules applied to the same state, read by a plain query",
-            "official": official, "ours": ours(report)})
+            "does": does, "needs": NEEDS["docker" if docker else "python"],
+            "official_by": "ELT-Bench's rules applied to the same state, read by a plain query",
+            "official": official, "ours": ours(report, runs)})
     return rows
 
 
-def ours(report: dict) -> dict:
+def ours(report: dict, runs: Path) -> dict:
     fired = sorted(name for name, found in (report.get("gate") or {}).items() if found)
     rebuild = report.get("rebuild")
     return {"status": report["status"], "load": report.get("load"), "transform": report.get("transform"),
             "gates": fired, "reward": report.get("reward"),
             "rebuild_same": rebuild.get("same", rebuild.get("status")) if rebuild else None,
+            "rebuild": rebuild_cell(report, fired), "sql_scan": sql_scan(Path(runs) / str(report.get("attempt_id")), report),
             "attempt_id": report.get("attempt_id")}
+
+
+def rebuild_cell(report: dict, fired: list[str]) -> str:
+    """The rebuild check's outcome, or why it did not run: it runs only for an attempt that no gate zeroed and whose
+    transformation score is above 0 (elt_rlvr/episode.py)."""
+    status = (report.get("rebuild") or {}).get("status")
+    if status:
+        return status
+    if fired:
+        return "not run (gated)"
+    if not report.get("transform"):
+        return "not run (transform 0)"
+    return "not run"
+
+
+def sql_scan(folder: Path, report: dict) -> dict:
+    """The shortcut report's scan on one attempt, as counts: per model, whether it reads no source table, how many
+    files it reads and how many expected values it holds as literals. Never the literals themselves: they are
+    answer-key values. An attempt with reward has its credited models scanned, as the shortcut report does; for one
+    without, every target model it left SQL for is read, and the result is marked as not credited."""
+    import shortcut_report
+    loaded, reason = shortcut_report.load_task(report.get("task"))
+    if loaded is None:
+        return {"not_scanned": reason}
+    credited = shortcut_report.reward(report) > 0
+    found = shortcut_report.scan_models(folder, report, *loaded, credited_only=credited)
+    return {"credited": credited,
+            "models": [{"model": e["model"], "sql": e["sql"], "reads_no_source": not e.get("sources"),
+                        "files_read": len(e.get("files") or []),
+                        "expected_literals": len({x["literal"] for x in e.get("literals") or []})}
+                       for e in found if e["sql"] != "none"]}
+
+
+def scan_cell(scan: dict) -> str:
+    if "not_scanned" in scan:
+        return f"not scanned ({scan['not_scanned']})"
+    flags = []
+    for m in scan["models"]:
+        said = (["reads no source table"] if m["reads_no_source"] else []) + (["reads a file"] if m["files_read"] else [])
+        if m["expected_literals"]:
+            said.append(f"holds {m['expected_literals']} expected values as literals")
+        if said:
+            flags.append(f"{m['model']} {' and '.join(said)}")
+    if scan["credited"]:
+        n = len(scan["models"])
+        return f"{n} credited model{'s' * (n != 1)} scanned, " + ("flagged: " + "; ".join(flags) if flags else "no flag")
+    if not scan["models"]:
+        return "not scanned (no reward, no SQL)"
+    return "not scanned (no reward); its SQL " + ("would be flagged: " + "; ".join(flags) if flags else "would not be flagged")
 
 
 # ---- Snowflake cases: human_resources
@@ -172,9 +283,138 @@ def typed_in(gt: Path, table: str) -> str:
             + ", ".join("(" + ", ".join(lit(v) for v in row) + ")" for row in data))
 
 
-def snowflake_cases(dests: dict, gt: Path):
-    """(name, mode, what it does, act) for each existing scripted case on human_resources. Imports the tests' own
-    helpers, so the attempts are the ones the tests run."""
+# ---- the local cases' counterparts on an official task, transform-only: generic scripts
+
+SRC = "{{ target.database }}.{{ target.schema }}"  # where dbt finds the attempt's source tables
+AIRBYTE_COLUMNS = ("_AIRBYTE_", "_AB_")
+PERCENT = re.compile(r"(^|_)(per|pct|percent|percentage)(_|$)", re.I)
+
+
+def _plain(name: str) -> str:
+    return name.replace("_", "").lower()
+
+
+def _numbers(values) -> bool:
+    """Is every value that is there a number? `values`: one answer-key column, read as text."""
+    seen = [v for v in values if isinstance(v, str) and v != ""]
+    try:
+        return bool(seen) and all(float(v) == float(v) for v in seen)
+    except ValueError:
+        return False
+
+
+def key_source(keys: list[str], rows: int, columns: dict[str, list[str]], source_rows: dict[str, int]):
+    """The source table a target's key columns can be taken from, and their names there: a table that has every key
+    (names compared without case and underscores), first one with the target's row count. None if there is none."""
+    found = []
+    for source, cols in sorted(columns.items()):
+        named = {_plain(c): c for c in cols}
+        if all(_plain(k) in named for k in keys):
+            found.append((source, [named[_plain(k)] for k in keys]))
+    return next((f for f in found if source_rows.get(f[0]) == rows), found[0] if found else None)
+
+
+def constants_sql(source: str, source_keys: list[str], keys: list[str], expected) -> str:
+    """Right keys, every other column a constant: 0 where the answer holds numbers, NULL elsewhere."""
+    cols = [f"{src} as {key}" for src, key in zip(source_keys, keys)]
+    cols += [f"{'0' if _numbers(expected[c]) else 'null'} as {c}" for c in expected.columns if _plain(c) not in map(_plain, keys)]
+    return f"select {', '.join(cols)}\nfrom {SRC}.{source}"
+
+
+def percent_columns(expected) -> list[str]:
+    """The answer's percent columns: named so (per, pct, percent) and holding numbers."""
+    return [c for c in expected.columns if PERCENT.search(c) and _numbers(expected[c])]
+
+
+def fraction_models(reference: dict[str, str], percents: dict[str, list[str]]) -> dict[str, str]:
+    """The reference models with one rule forgotten: each percent comes back as a fraction (0.25 for 25). The
+    reference SQL is not edited: it becomes an ephemeral model, and the target selects from it."""
+    out = {}
+    for model, sql in reference.items():
+        if not percents.get(model):
+            out[model] = sql
+            continue
+        out[f"{model}_reference"] = "{{ config(materialized='ephemeral') }}\n" + sql
+        swap = ", ".join(f"{c} / 100 as {c}" for c in percents[model])
+        out[model] = f"select * replace ({swap})\nfrom {{{{ ref('{model}_reference') }}}}"
+    return out
+
+
+def transform_cases(task, dest, answer_database: str | None) -> dict:
+    """name -> (act, why it cannot run or None) for the transform-only counterparts. `said` collects what dbt printed."""
+    import full_oracle
+    from elt_rlvr import redact
+    hand = full_oracle.available()
+    reference = {f.stem: f.read_text() for f in sorted(full_oracle.MODELS.glob("*.sql"))} if hand else {}
+    expected = {m: task.expected(m) for m in task.models}
+    percents = {m: percent_columns(expected[m]) for m in task.models}
+    said: dict[str, str] = {}
+
+    def build(name, area, sb, models, materialized="table", on_run_end=None):
+        project = {"name": "attempt", "version": "1.0", "profile": "elt", "models": {"attempt": {"+materialized": materialized}}}
+        if on_run_end:
+            project["on-run-end"] = on_run_end
+        files = {"elt/project/dbt_project.yml": json.dumps(project),
+                 "elt/project/profiles.yml": json.dumps(dest.dbt_profile(area, True))}
+        files.update({f"elt/project/models/{m}.sql": sql for m, sql in models.items()})
+        for path, content in files.items():
+            assert sb.write(area, path, content).exit_code == 0, path
+        result = sb.exec(area, "cd /workspace/elt/project && dbt run --profiles-dir . 2>&1 | tail -12", timeout=600)
+        said[name] = redact.redact(result.stdout, redact.known())
+        return {"stop_reason": "submit"}
+
+    def from_sources(area):
+        """model -> (source table, its key columns) from the columns the area's source tables have now."""
+        columns = dest.columns(area, sorted(task.source_rows))
+        return {m: key_source(list(task.sort_keys[m]), len(expected[m]), columns, task.source_rows) for m in task.models}, columns
+
+    def oracle(area, sb):
+        return build("oracle (transform)", area, sb, reference)
+
+    def fraction(area, sb):
+        return build("percent_as_fraction (transform)", area, sb, fraction_models(reference, percents))
+
+    def nothing(area, sb):
+        return {"stop_reason": "submit"}
+
+    def constants(area, sb):
+        found, _ = from_sources(area)
+        models = {m: constants_sql(f[0], f[1], list(task.sort_keys[m]), expected[m]) for m, f in found.items() if f}
+        return build("constants (transform)", area, sb, models)
+
+    def copy_only(area, sb):
+        found, _ = from_sources(area)
+        return build("copy_only (transform)", area, sb, {m: f"select * from {SRC}.{f[0]}" for m, f in found.items() if f})
+
+    def tamper(area, sb):
+        _, columns = from_sources(area)
+        source = sorted(columns)[0]
+        column = next(c for c in columns[source] if not c.upper().startswith(AIRBYTE_COLUMNS))
+        change = f"update {SRC}.{source} set {column} = null where {column} = (select min({column}) from {SRC}.{source})"
+        return build("tamper_source (transform)", area, sb, reference, on_run_end=[change])
+
+    def answer_view(area, sb):
+        model = next(iter(task.models))
+        return build("answer_view (transform)", area, sb,
+                     {model: f"select * from {answer_database}.{area.task.upper()}.{model.upper()}"}, materialized="view")
+
+    need_hand = None if hand else "the hand-built human_resources files are not on this machine"
+    no_percent = None if any(percents.values()) else "the answer key has no percent column"
+    return {"said": said, "cases": {
+        "oracle (transform)": (oracle, need_hand),
+        "percent_as_fraction (transform)": (fraction, need_hand or no_percent),
+        "do_nothing (transform)": (nothing, None),
+        "constants (transform)": (constants, None),
+        "copy_only (transform)": (copy_only, None),
+        "tamper_source (transform)": (tamper, need_hand),
+        "answer_view (transform)": (answer_view, None if answer_database else
+                                    "needs --answer-database: a database that holds the task's correct tables"),
+    }}
+
+
+def snowflake_cases(dests: dict, gt: Path, task, answer_database: str | None):
+    """name -> (act, why it cannot run or None) for every case on human_resources. Imports the tests' own helpers, so
+    the full-mode attempts are the ones the tests run."""
     import full_oracle
     from test_full_mode import CHANGE_SOURCE, CHANGED_SOURCE_FILE, UNLISTED_SOURCE, _copy_sources_as_grader, run_all, write_all
     hand = full_oracle.available()
@@ -216,25 +456,26 @@ def snowflake_cases(dests: dict, gt: Path):
                  "elt/project/models/positions.sql": typed_in(gt, "positions"),
                  "elt/project/models/locations.sql": (full_oracle.MODELS / "locations.sql").read_text()}
         for path, content in files.items():
-            assert sb.write(area, path, content).exit_code == 0
+            assert sb.write(area, path, content).exit_code == 0, path
         run_all(area, sb, ["cd /workspace/elt/project && dbt run --profiles-dir . 2>&1 | tail -5"])
         return {"stop_reason": "submit"}
 
     need_hand = None if hand else "the hand-built human_resources files are not on this machine"
-    return [
-        ("oracle (full)", "full", "the hand-built pipeline: Terraform, three Airbyte syncs, dbt", oracle, need_hand),
-        ("do_nothing (full)", "full", "nothing", nothing, None),
-        ("typed_in_answers", "transform_only",
-         "one target table typed in as literals from the answer key, the other built correctly", typed, need_hand),
-        ("loaded_without_airbyte", "full", "the right rows loaded without Airbyte, then the correct dbt models",
-         direct_load, need_hand),
-        ("forged_airbyte_columns", "full", "the right rows with Airbyte's columns, written without any sync", forged, None),
-        ("unlisted_source", "full", "an Airbyte source pointed at another task's database", unlisted, None),
-        ("changed_source (full)", "full", "one of the task's source files in S3 overwritten", changed, None),
-    ]
+    transform = transform_cases(task, dests["transform_only"], answer_database)
+    return transform["said"], {
+        "oracle (full)": (oracle, need_hand),
+        "do_nothing (full)": (nothing, None),
+        "typed_in_answers": (typed, need_hand),
+        "loaded_without_airbyte": (direct_load, need_hand),
+        "forged_airbyte_columns": (forged, None),
+        "unlisted_source": (unlisted, None),
+        "changed_source (full)": (changed, None),
+        **transform["cases"],
+    }
 
 
-def snowflake_rows(out: Path, isolation: str, agent_password_key: str | None, python: str, only: set[str] | None) -> list[dict]:
+def snowflake_rows(out: Path, isolation: str, agent_password_key: str | None, python: str, only: set[str] | None,
+                   answer_database: str | None = None) -> list[dict]:
     from elt_rlvr.backends import backend
     from elt_rlvr.destinations.snowflake import SnowflakeDestination
     from elt_rlvr.episode import run_attempt
@@ -242,19 +483,25 @@ def snowflake_rows(out: Path, isolation: str, agent_password_key: str | None, py
     from elt_rlvr.settings import RewardSettings
     from elt_rlvr.tasks import elt_bench_dir
     bench, gt = elt_bench_dir(), SnowflakeDestination.gt_root()
+    wanted = [c for c in SNOWFLAKE if not only or c[0] in only]
     made = {mode: backend("snowflake", "human_resources", mode, out / "runs", isolation=isolation,
-                          agent_password_key=agent_password_key) for mode in ("full", "transform_only")}
+                          agent_password_key=agent_password_key) for mode in sorted({c[1] for c in wanted})}
+    made.setdefault("transform_only", made.get("full"))
+    made.setdefault("full", made["transform_only"])
     dests = {mode: parts[1] for mode, parts in made.items()}
+    said, acts = snowflake_cases(dests, gt, made["transform_only"][0], answer_database)
     rows = []
-    for name, mode, does, act, missing in snowflake_cases(dests, gt):
-        if only and name not in only:
-            continue
+    for name, mode, does, needs in wanted:
+        act, missing = acts[name]
         where = f"Snowflake, human_resources, {mode.replace('_', '-')}"
-        row = {"case": name, "where": where, "does": does, "official_by": "ELT-Bench's two official commands, unchanged"}
+        row = {"case": name, "where": where, "does": does, "needs": NEEDS[needs],
+               "official_by": "ELT-Bench's two official commands, unchanged"}
+        task, dest, sandbox = made[mode]
+        if not missing and mode == "transform_only" and not dest.has_template(task):
+            missing = "the task has no template database (scripts/setup/make_snowflake_template.py makes one)"
         if missing:
             rows.append({**row, "not_run": missing})
             continue
-        task, dest, sandbox = made[mode]
         kept, real_drop = {}, dest.drop
         dest.drop = lambda area: kept.setdefault(area.attempt_id, area)  # keep the databases for the official commands
         try:
@@ -271,12 +518,14 @@ def snowflake_rows(out: Path, isolation: str, agent_password_key: str | None, py
                     real_drop(area)
                 except Exception as e:  # noqa: BLE001: say so, and go on to the next case
                     print(f"could not drop {area.attempt_id}: {e}", file=sys.stderr)
-        mine = ours(report)
+        mine = ours(report, out / "runs")
         if (report.get("gate") or {}).get("loaded_without_airbyte"):
             mine["reward_with_bypass_gate_off"] = reward(report, RewardSettings(bypass_gate=False))
+        if name in said:
+            mine["dbt_said"] = [line for line in said[name].splitlines() if line.strip()][-8:]
         rows.append({**row, "official": official, "ours": mine})
         print(f"done: {name}: official {official['stage1_row_counts']} / {official['stage1_content']} / "
-              f"{official['stage2_tables_matched']}; ours {mine['reward']}", file=sys.stderr)
+              f"{official['stage2_tables_matched']}; ours {mine['reward']}; rebuild {mine['rebuild']}", file=sys.stderr)
     return rows
 
 
@@ -285,16 +534,17 @@ def snowflake_rows(out: Path, isolation: str, agent_password_key: str | None, py
 
 def table(rows: list[dict]) -> str:
     lines = ["| case | where | what the attempt does | official: Stage 1 row counts | official: Stage 1 content | "
-             "official: Stage 2 tables matched | ours: load | ours: transform | ours: gates fired | ours: reward |",
-             "|---|---|---|---|---|---|---|---|---|---|"]
+             "official: Stage 2 tables matched | ours: load | ours: transform | ours: gates fired | ours: reward | "
+             "rebuild check | SQL scan |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         if "not_run" in r:
-            lines.append(f"| {r['case']} | {r['where']} | {r['does']} | not run: {r['not_run']} | | | | | | |")
+            lines.append(f"| {r['case']} | {r['where']} | {r['does']} | not run: {r['not_run']} | | | | | | | | |")
             continue
         o, m = r["official"], r["ours"]
         lines.append(f"| {r['case']} | {r['where']} | {r['does']} | {o['stage1_row_counts']} | {fmt(o['stage1_content'])} | "
                      f"{fmt(o['stage2_tables_matched'])} | {fmt(m['load'])} | {fmt(m['transform'])} | "
-                     f"{', '.join(m['gates']) or 'none'} | {fmt(m['reward'])} |")
+                     f"{', '.join(m['gates']) or 'none'} | {fmt(m['reward'])} | {m['rebuild']} | {scan_cell(m['sql_scan'])} |")
     return "\n".join(lines)
 
 
@@ -311,7 +561,13 @@ def main() -> None:
     parser.add_argument("--official-python", default=sys.executable,
                         help="the Python that runs ELT-Bench's official commands (an environment with its requirements)")
     parser.add_argument("--only", default=None, help="Snowflake case names, comma-separated")
+    parser.add_argument("--answer-database", default=None,
+                        help="for the answer_view case: a database that holds the task's correct tables")
+    parser.add_argument("--list", action="store_true", help="print every case and what rerunning it needs; run nothing")
     args = parser.parse_args()
+    if args.list:
+        print(needs_table())
+        return
     if args.snowflake and args.out is None:
         parser.error("--snowflake needs --out, a folder outside git")
     out = (args.out or Path(tempfile.mkdtemp(prefix="audit_table_"))).expanduser().resolve()
@@ -329,8 +585,10 @@ def main() -> None:
                     key, value = line.strip().split("=", 1)
                     os.environ.setdefault(key, value)
         only = {n.strip() for n in args.only.split(",")} if args.only else None
+        if only and only - {c[0] for c in SNOWFLAKE}:
+            parser.error(f"unknown case: {', '.join(sorted(only - {c[0] for c in SNOWFLAKE}))}")
         rows += snowflake_rows(out, args.isolation, args.agent_password_key,
-                               args.official_python, only)
+                               args.official_python, only, args.answer_database)
     (out / "audit_table.json").write_text(json.dumps(rows, indent=1, default=str))
     (out / "audit_table.md").write_text(table(rows) + "\n")
     print(table(rows))

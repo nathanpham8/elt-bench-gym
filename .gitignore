@@ -234,3 +234,10 @@ runs/
 
 # private keys (never committed)
 .secrets/
+
+# report outputs that can quote an official task's answer key or solution: written outside the repository, and
+# ignored here in case one is pointed at it
+shortcut_report.json
+shortcut_report.md
+audit_table.json
+audit_table.md

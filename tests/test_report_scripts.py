@@ -90,6 +90,86 @@ def test_audit_table_local_cases_show_where_the_two_judges_differ(tmp_path):
     assert view["official"]["stage2_tables_matched"] == "1/2" and view["ours"]["reward"] == 0
     text = audit.table([*rows.values(), {"case": "x", "where": "w", "does": "d", "not_run": "no files"}])
     assert "| tamper_source |" in text and "not run: no files" in text
+    # the two checks beside the reward: the rebuild check's outcome or why it did not run, and the SQL scan
+    assert rows["oracle"]["ours"]["rebuild"] == "same" and changed["ours"]["rebuild"] == "not run (gated)"
+    assert view["ours"]["rebuild"] == "not run (transform 0)"
+    assert audit.scan_cell(rows["oracle"]["ours"]["sql_scan"]) == "2 credited models scanned, no flag"
+    assert audit.scan_cell(changed["ours"]["sql_scan"]) == "not scanned (no reward); its SQL would not be flagged"
+    assert audit.scan_cell(view["ours"]["sql_scan"]) == ("not scanned (no reward); its SQL would be flagged: "
+                                                         "wall_system_market reads no source table and reads a file")
+    assert "| rebuild check | SQL scan |" in text and "| same | 2 credited models scanned, no flag |" in text
+
+
+def test_the_audit_scan_counts_expected_values_and_never_quotes_them(tmp_path):
+    """The scan finds an answer typed in as literals; what the audit table keeps of it is a count. For an official
+    task those literals are answer-key values, which must not reach a file that could be committed."""
+    import csv
+    audit = load("audit_table")
+    from elt_rlvr.scripted import ANSWER_KEY
+    names = sorted({line["system_name"] for line in csv.DictReader(open(ANSWER_KEY))})[:3]
+    folder = tmp_path / "wall_fasteners_typed"
+    (folder / "workspace/elt/project/models").mkdir(parents=True)
+    (folder / "workspace/elt/project/dbt_project.yml").write_text("{}")
+    typed = "select " + ", ".join(f"'{n}' as c{i}" for i, n in enumerate(names))
+    (folder / "workspace/elt/project/models/wall_system_market.sql").write_text(typed)
+    report = {"task": "wall_fasteners", "attempt_id": "wall_fasteners_typed", "status": "graded", "reward": 1.0,
+              "transform": 1.0, "rebuild": {"status": "same", "same": True},
+              "tables": {"wall_system_market": {"status": "ok", "rows_got": 8, "rows_expected": 8, "match": True}}}
+    mine = audit.ours(report, tmp_path)
+    assert mine["sql_scan"] == {"credited": True, "models": [
+        {"model": "wall_system_market", "sql": "as written", "reads_no_source": True, "files_read": 0, "expected_literals": 3}]}
+    row = {"case": "typed", "where": "w", "does": "d", "official": {"stage1_row_counts": "pass", "stage1_content": None,
+                                                                    "stage2_tables_matched": "1/1"}, "ours": mine}
+    kept = audit.table([row]) + json.dumps(row)
+    assert "flagged: wall_system_market reads no source table and holds 3 expected values as literals" in kept
+    assert not any(n in kept for n in names)
+    report["reward"] = 0.0  # an attempt that earned nothing is read too, and marked
+    assert audit.scan_cell(audit.ours(report, tmp_path)["sql_scan"]).startswith("not scanned (no reward); its SQL would be flagged")
+
+
+def test_the_official_task_cases_are_generic_scripts():
+    """The transform-only counterparts on an official task take every name from the task and the warehouse."""
+    import pandas as pd
+    audit = load("audit_table")
+    columns = {"staff": ["_AIRBYTE_RAW_ID", "STAFFID", "TEAMID"], "team": ["_AIRBYTE_RAW_ID", "TEAMID", "NAME"]}
+    rows = {"staff": 25, "team": 4}
+    # the key comes from a source table that has it (names without case and underscores), the one with the target's rows
+    assert audit.key_source(["team_id"], 4, columns, rows) == ("team", ["TEAMID"])
+    assert audit.key_source(["team_id"], 9, columns, rows) == ("staff", ["TEAMID"])
+    assert audit.key_source(["no_such"], 4, columns, rows) is None
+    expected = pd.DataFrame({"TEAM_ID": ["1", "2"], "TEAM_NAME": ["a", None], "PER_SENIOR": ["50.0", None], "HEADS": ["3", "0"]})
+    assert audit.constants_sql("team", ["TEAMID"], ["team_id"], expected) == (
+        "select TEAMID as team_id, null as TEAM_NAME, 0 as PER_SENIOR, 0 as HEADS\nfrom {{ target.database }}.{{ target.schema }}.team")
+    # a percent column is one named so that holds numbers; the reference SQL is wrapped, not edited
+    assert audit.percent_columns(expected) == ["PER_SENIOR"]
+    assert audit.percent_columns(pd.DataFrame({"PERSON": ["1"], "SUPER": ["2"], "PCT_NAME": ["x"]})) == []
+    models = audit.fraction_models({"teams": "select 1", "staff": "select 2"}, {"teams": ["PER_SENIOR"], "staff": []})
+    assert models == {"staff": "select 2", "teams_reference": "{{ config(materialized='ephemeral') }}\nselect 1",
+                      "teams": "select * replace (PER_SENIOR / 100 as PER_SENIOR)\nfrom {{ ref('teams_reference') }}"}
+
+
+def test_every_audit_case_says_what_a_rerun_needs_and_the_readme_has_the_same_table():
+    audit = load("audit_table")
+    listed = audit.cases()
+    assert [c["needs"] for c in listed] == sorted((c["needs"] for c in listed), key=list(audit.NEEDS).index)
+    assert listed[0]["needs"] == "python" and {c["needs"] for c in listed} == set(audit.NEEDS)
+    names = [c[0] for c in audit.SNOWFLAKE]
+    assert len(set(names)) == len(names) == 14 and len(audit.LOCAL) == 7
+    # only a case whose script is generic may say it needs no more than the setup: it reads nothing outside the repository
+    readme = (SCRIPTS.parent / "README.md").read_text()
+    for line in audit.needs_table().splitlines():
+        assert line in readme, line
+
+
+def test_the_report_files_that_can_quote_an_answer_key_are_ignored_by_git():
+    import shutil
+    import subprocess
+    repo = SCRIPTS.parent
+    if not (repo / ".git").exists() or not shutil.which("git"):
+        pytest.skip("not a git checkout")
+    for name in ("shortcut_report.json", "shortcut_report.md", "audit_table.json", "audit_table.md"):
+        for where in ("", "docs/", "some/folder/"):
+            assert subprocess.run(["git", "check-ignore", "-q", where + name], cwd=repo).returncode == 0, where + name
 
 
 def test_typed_in_answers_are_literals_only(tmp_path):

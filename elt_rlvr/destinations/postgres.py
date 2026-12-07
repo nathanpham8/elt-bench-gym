@@ -41,7 +41,7 @@ from elt_rlvr.destinations.base import ID, Area, AttemptFault, Destination, Dest
 from elt_rlvr.tasks import REPO, Task, TaskError
 
 DB = "elt"
-IMAGE = "postgres:16"
+IMAGE = "postgres:16.16"  # one exact server version: a new minor release must not change what an attempt scores
 MOUNT = "/warehouse"  # where a sandbox sees the socket folder
 LABEL = "elt_pg"  # every container of ours carries it: what sweep() removes
 AGENT, GRADER = "elt_agent", "elt_grader"

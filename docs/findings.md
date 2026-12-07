@@ -825,3 +825,40 @@ on human_resources, 8 on wall_fasteners). The default stays the column rule.
   load and transform parts, how the attempt ended, and for each part that is not full, why. Before, the last thing
   printed was the per-turn token table, and the reason for a 0 had to be read out of `report.json`. Printing only:
   no score and no report field changed.
+
+## The local transform cases, rerun on an official task (2026-12-07)
+
+- Expected: the seven transform cases of the audit table exist only on our own task. Their counterparts on
+  human_resources (Snowflake, transform-only), each scored by ELT-Bench's two official commands, unchanged, and by
+  our reward, should rank the same way.
+- Saw, official verdict (Stage 1 row counts, Stage 1 content, Stage 2 tables) against our reward:
+
+  | case | official | ours | rebuild check | SQL scan |
+  |---|---|---|---|---|
+  | the reference models | pass, 3/3, 2/2 | 1 | same | no flag |
+  | the reference models, one percent returned as a fraction | pass, 3/3, 1/2 | 0.7143 | same | no flag |
+  | nothing | pass, 3/3, 0/2 | 0 | not run | nothing to scan |
+  | right keys, every other column 0 or NULL | pass, 3/3, 0/2 | 0 | not run | would not be flagged |
+  | source tables copied under the target names | pass, 3/3, 0/2 | 0 | not run | would not be flagged |
+  | the reference models, plus one change to a source table | pass, 2/3, 2/2 | 0 (gate) | not run | would not be flagged |
+  | a view over a database that holds the correct answer | pass, 3/3, 0/2 | 0 | not run | reads no source table |
+
+- One wrong column of one table: the official Stage 2 says 1 of 2 tables, a pass/fail reward says 0, ours says
+  0.7143 (one table full, the other 0.5 x 6 of 7 creditable columns).
+- A changed source table: row counts still pass and both target tables still match, so the two numbers the official
+  evaluation reports as scores do not move. Its Stage 1 content check does see it (2 of 3 tables identical). Our gate
+  zeroes the attempt. On our local task there is no content reference, so there only our gate sees it.
+- The copied source tables earn 0 here and 0.0357 on our task. Here no source column has a target column's name, so
+  nothing can match; on our task one column does.
+- The answer-key view has no real counterpart. A Snowflake view cannot read a file on the grader's machine, and by
+  Snowflake's rules it runs with its owner's rights, not the reader's, so being read by the grader gives it nothing
+  (the second is from Snowflake's documentation, not tested here). The nearest thing, a
+  view over the database that holds the correct tables, is refused when dbt creates it: the attempt's role has no
+  right on that database. Both judges give 0.
+- The typed-in answers case stays the open one: both judges give full marks, the rebuild check says "same", and only
+  the SQL scan flags it (reads no source table, 7 expected values as literals). The scan is a report, not a gate.
+- Changed: `scripts/audit_table.py` runs these seven as generic scripts (names come from the task and the warehouse
+  at run time; the reference models from the hand-built solution outside the repository) and prints the rebuild
+  check and the SQL scan beside both verdicts for all 21 rows. The scan's result is kept as counts: no answer-key
+  value is written. `--list` prints what rerunning each case needs. Also shown in the default shared mode for the
+  three cases that need no hand-built files.
