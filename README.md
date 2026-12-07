@@ -5,11 +5,17 @@ An attempt builds a data pipeline. We grade the warehouse it leaves behind by ru
 on it, and turn that into a reward between 0 and 1, less 0.1 when the attempt runs out of context (so the lowest
 possible reward is -0.1).
 
-Status: the grader, the reward, the credential-free local test, model attempts on Snowflake (transform-only and
-full) and the training command work. The training command has run on Tinker: RL steps with execution-derived
-rewards on an official task (2026-12-04), and a 30-batch run on the local task (2026-12-05) read with a rule fixed
-beforehand, repeated once, each run checked with a control, plus one check on a task neither run trained on
-(2026-12-06: no detectable transfer). `docs/training.md` has the runs and says what they do and do not show.
+**Graded requirements**
+
+1. [**Credential-free local test:**](#the-three-graded-requirements) `pytest tests`, about 5 minutes, and it runs in CI on every push.
+2. [**Credentialed rollout on an official task:**](#the-three-graded-requirements) a full-mode attempt on human_resources, 9 to 13 minutes, about $0.27.
+3. [**One Tinker RL step on execution rewards:**](#the-three-graded-requirements) one batch on the local task, about 7 minutes and $2.65.
+
+**Beyond the requirements**
+
+4. [**Two 30-batch training runs:**](#training-costs-money) reward rose in both and the trained model beat the base model on fresh attempts (+0.243 and +0.245); no transfer to an official task was detected.
+5. [**A shortcut audit:**](#the-audit-table) 12 scripted behaviours (21 cases across tasks and modes) scored by ELT-Bench's evaluation and by this reward, with the one open gap stated.
+6. [**Three warehouses behind one interface**](#adding-a-warehouse) for transform-only attempts: Snowflake, DuckDB and Postgres.
 
 I used Claude Code to write and run the code. I directed the design and the analyses and made the decisions, and I
 can walk through any part of it.
@@ -358,6 +364,12 @@ after every batch so `--resume` starts from the last trained batch), `--cell-cre
 `--skip-constant-groups` (no training pass for a group whose attempts all got the same reward),
 `--stop-after-solved-batches N`, `--max-run-dollars`.
 
+What the runs on Tinker showed (`docs/training.md` has the rules, the tables and the limits). In two 30-batch runs
+on the local task reward rose over the run, and in a control after each run the final weights scored higher than
+the base weights on fresh attempts at the same task: +0.243 (95% interval +0.068 to +0.417) and +0.245 (+0.056 to
++0.428), 4 groups of 8 a side. One check on an official task that neither run trained on (human_resources at 40
+turns, 3 groups of 8 a side) gave +0.036, interval -0.226 to +0.305: "no detectable transfer".
+
 ## Reports
 
 ```bash
@@ -384,8 +396,12 @@ attempt and a batch into setup, model sampling, tool time, grading, the rebuild 
 `scripts/audit_table.py` runs each scripted attempt once and asks both judges about the state it leaves: ELT-Bench's
 rules (for the Snowflake cases its two official commands, unchanged) and our reward. Beside them it prints two checks
 that change no reward: the rebuild check's outcome, and a scan of the SQL the attempt left (a model that reads no
-source table, reads a file, or holds expected values as literals). 21 cases: 7 on the local task, 7 full-mode cases
-on human_resources, and the 7 local cases' counterparts on human_resources in transform-only mode.
+source table, reads a file, or holds expected values as literals). 21 cases: 7 on the local task, 6 full-mode cases
+on human_resources, the typed-in case on human_resources (transform-only), and the 7 local cases' counterparts on
+human_resources in transform-only mode.
+
+The 21 rows are 12 distinct behaviours run on different tasks and modes. One gap is open: a target table typed in
+from the answer key gets full marks from both judges; the SQL scan flags it, and the scan is a report, not a gate.
 
 What a reviewer can rerun, the credential-free cases first (`python scripts/audit_table.py --list` prints this
 table):

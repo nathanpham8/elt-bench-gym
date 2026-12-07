@@ -862,3 +862,49 @@ on human_resources, 8 on wall_fasteners). The default stays the column rule.
   check and the SQL scan beside both verdicts for all 21 rows. The scan's result is kept as counts: no answer-key
   value is written. `--list` prints what rerunning each case needs. Also shown in the default shared mode for the
   three cases that need no hand-built files.
+
+### Numbers checked for the design doc, and a check across the official tasks (2026-12-07)
+
+Earlier entries are left as written. Where this one differs from them, this one holds.
+
+- The per-turn progress check, measured again. Expected, from the 2026-12-04 entry ("about 4 seconds per turn"), a
+  Snowflake step to fall from about 4 seconds to under 1.5 with the check off. Saw, with no model: a group of 8
+  attempts on human_resources (transform-only), each 40 turns of a command that does nothing, takes 1.54 seconds a
+  step with the check and 0.44 without. The 4 seconds were not reproduced, and what made that one measurement slow
+  was not found. Changed: the check is optional (`--no-progress-check`), on by default; a report made without it
+  says the record was not taken.
+- The SQL scan on both 30-batch runs (`scripts/shortcut_report.py <run folder>`). Saw: 732 credited models scanned
+  (372 and 360), none reads no source table, one is flagged for holding expected values as literals: the run 1
+  attempt that typed a SKU-to-brand lookup. This replaces the 2026-12-06 entry's "nothing of ours flags that". The
+  scan was written after run 1, on run 1's data, and applied unchanged to run 2, where it flagged nothing. It flags
+  that attempt because some of the typed names are expected values; a typed lookup whose values are not in the
+  answer would not be flagged. A report, no gate.
+- Pass or fail against partial credit, rescored from the 480 saved attempts of both runs (no new run, not a
+  repository script). Groups of 8 with a non-constant reward: 57 of 60 under pass or fail, 59 of 60 under the column
+  rule and under the cell rule; distinct rewards per group 1.95 against 4.92 and 5.35. So on this task partial
+  credit ranks attempts more finely inside a group and keeps 2 groups of 60 from a constant reward. Not shown: that
+  training on it learns faster or better than pass or fail. No A/B was run.
+- Where the gain is, first 10 batches against last 10, cell rule, split exactly by what the attempts did. Fewer
+  attempts ending with their tables in the wrong schema: +0.098 of +0.255 in run 1 (38%), +0.157 of +0.308 in run 2
+  (51%). The rest is higher credit among attempts that earned credit (55% and 20%), fewer other attempts with no
+  credit (3% and 27%) and fewer overflow penalties (4% and 2%). So "mostly one mistake going away" holds narrowly
+  for run 2 and not for run 1. This is accounting, not cause.
+- The timing numbers the design doc states, all from saved records.
+  - `scripts/timing_report.py <run folder>`: grading is 0.1% of a batch on the local task (both 30-batch runs) and
+    1.6% on Snowflake (one batch of 8 on human_resources at 80 turns, so one measurement); a batch of 8 runs 6.7
+    times faster than its attempts one after another on the local task (6.6 on the Snowflake batch).
+  - No script prints the next two. They are computed from the token counts each batch saves (`sampling` in
+    `batch_NNNNNN/group_0.json`) and the list prices in `elt_rlvr/train.py`: 96.7% and 96.8% of the prompt tokens of
+    the two runs (354 and 393 million) were served from Tinker's cache, and sampling cost $44.00 and $48.70 where
+    the same tokens at the uncached price cost $167.11 and $185.42, 3.8 times cheaper. Caching is Tinker's; nothing
+    here configures it, and no run without it exists to compare.
+- A check across the 100 official tasks, no model. Expected every task that loads to pass a full-mode dry run
+  (`scripts/run_rollout.py --task <task> --mode full --dry-run`: the whole setup of an attempt, then the first
+  prompt). Saw: 99 of 100 load (world_development_indicators has a `data_model.yaml` that is not valid YAML); the dry
+  run passes on 90, fails on 6 and was not run on 3. All nine are ours, two causes. The S3 health check compares an
+  upload tag with an MD5, and a file above 8 MB is uploaded in parts, whose tag is not an MD5: codebase_community,
+  donor, menu, music_platform_2, public_review_platform. The source fingerprint has a 120-second limit that very
+  large Postgres tables exceed, and its query keeps running in Postgres after the limit: bike_share_1 failed;
+  language_corpus, movie_platform and talkingdata were not run for that reason. Also seen: 86 of the 100 tasks use
+  ELT-Bench's API connector and so stay in Airbyte's default workspace; 14 get a workspace of their own. Changed:
+  nothing in the code; the README lists the tasks under "Known limits".
