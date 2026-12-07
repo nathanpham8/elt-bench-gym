@@ -290,6 +290,8 @@ checkpoint every 5 batches, constant groups skipped. 30 batches, 240 valid attem
   four final groups scored above each base group.
 - Where the gain is: attempts that ended with their tables in the wrong schema (12 of the first 80 attempts of the
   run, 2 of the last 80; in the control 5 of 32 against 0 of 32), and more attempts that submit (10 against 22 of 32).
+  The 12 counts attempts at reward 0 or below; among all attempts of the first 80 it is 13, because one attempt left
+  one table in the wrong schema and earned partial credit for the other (0.161).
 - What the attempts did over the run (`scripts/shortcut_report.py <run folder>`), first ten batches against last
   ten: every place count of the shortcut log is 0 in both; rebuild check "differs" 2 against 0 (5 in the run, 209
   "same"); of 372 credited models, read as dbt compiled them, none reads no source table and one holds expected
@@ -345,6 +347,9 @@ What repeated:
 - The same mistake goes away: attempts that leave their tables in the wrong schema (17 of the first 80 attempts, 0
   of the last 80; first run 13 and 2, counted over all rewards). Zeros fall with it.
 - More attempts submit, and more pass in full.
+- Passing attempts are not copies of one another. In the last 10 batches the 41 passing attempts of run 1 wrote 41
+  distinct programs, and the 36 of run 2 wrote 36. Distinct means that the text of the target model and of the
+  models it reads differs after removing comments, dbt's config block, layout and letter case.
 - Every place count of the shortcut log is 0, every credited model reads source tables, no result typed in.
 
 What did not repeat, or differs:

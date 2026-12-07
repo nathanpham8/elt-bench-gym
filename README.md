@@ -14,6 +14,8 @@ beforehand, repeated once, each run checked with a control, plus one check on a 
 I used Claude Code to write and run the code. I directed the design and the analyses and made the decisions, and I
 can walk through any part of it.
 
+Design doc: https://docs.google.com/document/d/1hSBbEv516gR6V50bGJ0dPGHfjXFs142DHzWJZuUQYpI/edit
+
 ## The three graded requirements
 
 Every command in this section runs on a stock ELT-Bench setup. It uses ELT-Bench's own Snowflake logins (the

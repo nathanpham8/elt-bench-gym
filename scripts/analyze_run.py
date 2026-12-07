@@ -379,7 +379,9 @@ def figure(series: list[dict]):
     """Mean reward per batch against batch number, one line per run, the reward axis from 0 to 1."""
     from matplotlib.figure import Figure  # only this option needs matplotlib
 
-    fig = Figure(figsize=(7.5, 4.2), dpi=200, facecolor="white")
+    # short and wide, with text large enough to stay readable when the figure is placed at page width in a document
+    fig = Figure(figsize=(6.5, 2.6), dpi=200, facecolor="white")
+    text, title = 13.5, 16.5
     ax = fig.add_subplot()
     last = max(max(s["batch"]) for s in series)
     ends = sorted(s["mean_reward"][-1] for s in series)
@@ -392,7 +394,7 @@ def figure(series: list[dict]):
                 clip_on=False, zorder=3)
         if end_labels:
             ax.annotate(s["label"], (s["batch"][-1], s["mean_reward"][-1]), xytext=(7, 0), textcoords="offset points",
-                        va="center", color=INK, fontsize=9, annotation_clip=False)
+                        va="center", color=INK, fontsize=text, annotation_clip=False)
     ax.set_ylim(0, 1)
     ax.set_xlim(-0.5, last + 0.5)
     ax.set_yticks([0, 0.25, 0.5, 0.75, 1])
@@ -402,13 +404,15 @@ def figure(series: list[dict]):
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
     ax.spines["bottom"].set_color(GRID)
-    ax.tick_params(colors=QUIET, length=0, labelsize=9)
-    ax.set_xlabel("batch number", color=QUIET, fontsize=9)
-    ax.set_ylabel(f"mean reward of the batch ({NAMES[FIGURE_RULE]})", color=QUIET, fontsize=9)
+    ax.tick_params(colors=QUIET, length=0, labelsize=text)
+    ax.set_xlabel("batch number", color=QUIET, fontsize=text)
+    ax.set_ylabel(f"mean reward\n({NAMES[FIGURE_RULE]})", color=QUIET, fontsize=text)
     tasks = ", ".join(sorted({str(s["task"]) for s in series}))
-    ax.set_title(f"{tasks}: mean reward per batch", loc="left", color=INK, fontsize=11)
-    ax.legend(loc="upper left", frameon=False, fontsize=9, labelcolor=INK, ncols=len(series))
-    fig.subplots_adjust(left=0.09, right=0.92, top=0.9, bottom=0.13)
+    ax.set_title(f"{tasks}: mean reward per batch", loc="left", color=INK, fontsize=title, pad=9)
+    # lower right: late batches score high, so that corner is free of points
+    ax.legend(loc="lower right", frameon=False, fontsize=text, labelcolor=INK, ncols=len(series), borderaxespad=0.2,
+              handlelength=1.6, columnspacing=1.2)
+    fig.subplots_adjust(left=0.155, right=0.895, top=0.845, bottom=0.235)
     return fig
 
 
