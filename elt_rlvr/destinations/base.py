@@ -41,6 +41,13 @@ class Destination(ABC):
     display_name: str  # as prompts name the warehouse
     folds_unquoted_to: str | None = None  # "upper" for Snowflake: then a lower-case name can only come from quoting
     isolation: str = "not_applicable"  # how attempts are kept apart (elt_rlvr.settings.ISOLATION); saved in reports
+    mode: str = "transform_only"  # "transform_only": create() puts the source tables in the area. "full": it starts empty
+    runs: Path  # the folder that holds runs/<attempt id>; every destination sets it
+
+    def has_template(self, task: Task) -> bool:
+        """Can create() make a transform-only area for this task now? Default: yes. A warehouse whose source tables
+        come from a template that someone must build first answers from whether it exists."""
+        return True
 
     def options(self) -> dict:
         """What elt_rlvr.backends.backend needs to build another destination like this one (the rebuild check)."""

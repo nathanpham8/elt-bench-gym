@@ -6,7 +6,8 @@ from pathlib import Path
 
 from elt_rlvr.settings import DEFAULT_ISOLATION
 
-HOST_KINDS = ("local",)  # an attempt's commands run as plain processes on this machine, as the user who started the run
+# kinds whose attempts run their commands as plain processes on this machine, as the user who started the run
+HOST_KINDS = ("local", "local_postgres")
 
 
 class HostBackendRefused(RuntimeError):
@@ -25,30 +26,63 @@ def refuse_host_for_model(kind: str, scripted_policy: bool = False) -> None:
             f"'local_container' (DuckDB, a container with no network) or 'snowflake'.")
 
 
+def _local(task_name: str, mode: str, runs: Path, **_):
+    from elt_rlvr.destinations.duckdb import DuckDBDestination
+    from elt_rlvr.sandbox import LocalSandbox
+    from elt_rlvr.tasks import load_local_task
+    dest = DuckDBDestination(runs)
+    return load_local_task(task_name), dest, LocalSandbox(dest)
+
+
+def _local_container(task_name: str, mode: str, runs: Path, **_):
+    from elt_rlvr.destinations.duckdb import DuckDBDestination
+    from elt_rlvr.sandbox_docker import OfflineSandbox
+    from elt_rlvr.tasks import load_local_task
+    dest = DuckDBDestination(runs)
+    return load_local_task(task_name), dest, OfflineSandbox(dest)
+
+
+def _local_postgres(task_name: str, mode: str, runs: Path, **_):
+    import dataclasses
+
+    from elt_rlvr.destinations.postgres import PostgresDestination
+    from elt_rlvr.sandbox import LocalSandbox
+    from elt_rlvr.tasks import load_local_task
+    task = load_local_task(task_name)  # its answer key was computed on DuckDB; the oracle test shows it holds here
+    # the task's own config.yaml describes its DuckDB area: the attempt gets the destination's section alone
+    task = dataclasses.replace(task, agent_files={**task.agent_files, "config.yaml": b"{}\n"})
+    dest = PostgresDestination(runs)
+    return task, dest, LocalSandbox(dest)
+
+
+def _snowflake(task_name: str, mode: str, runs: Path, isolation: str = DEFAULT_ISOLATION,
+               agent_password_key: str | None = None):
+    from elt_rlvr.destinations.snowflake import SnowflakeDestination
+    from elt_rlvr.sandbox_docker import GuardedSandbox
+    from elt_rlvr.tasks import load_official_task
+    dest = SnowflakeDestination(runs, mode=mode, isolation=isolation, agent_password_key=agent_password_key)
+    task = load_official_task(task_name, mode=mode, expected_root=SnowflakeDestination.gt_root())
+    return task, dest, GuardedSandbox(dest, mode)
+
+
+# The one place that says which task loader, warehouse and sandbox go together. A new warehouse is registered here:
+# one function that returns (task, destination, sandbox), and one line in KINDS (docs/adding_a_warehouse.md).
+KINDS = {
+    "snowflake": _snowflake,  # official tasks; a database per attempt; a container behind ELT-Bench's network guard
+    "local": _local,  # DuckDB, plain processes on this machine: scripted attempts and tests only (HOST_KINDS)
+    "local_container": _local_container,  # DuckDB, one container per attempt with no network: for a model
+    "local_postgres": _local_postgres,  # Postgres in a throwaway container per attempt, plain processes (HOST_KINDS)
+}
+ISOLATION_KINDS = ("snowflake",)  # kinds for which settings.ISOLATION means something; elsewhere "not_applicable"
+
+
 def backend(kind: str, task_name: str, mode: str, runs: Path, isolation: str = DEFAULT_ISOLATION,
             agent_password_key: str | None = None):
-    """(task, destination, sandbox) for "local" (DuckDB, plain processes, credential-free; no isolation),
-    "local_container" (DuckDB, one container per attempt with no network: what a model attempt needs, since the
-    answer key and the solution are on this machine) or "snowflake" (a database per attempt; container with the
-    network guard).
+    """(task, destination, sandbox) for one of KINDS.
 
     isolation (Snowflake only): "shared" runs with a stock ELT-Bench setup's own logins; "per_attempt" adds a role
     and a token per attempt. agent_password_key (shared only) names a value in the environment or .env to use in
     place of the password in the task's config.yaml."""
-    if kind in ("local", "local_container"):
-        from elt_rlvr.destinations.duckdb import DuckDBDestination
-        from elt_rlvr.tasks import load_local_task
-        dest = DuckDBDestination(runs)
-        if kind == "local":
-            from elt_rlvr.sandbox import LocalSandbox
-            return load_local_task(task_name), dest, LocalSandbox(dest)
-        from elt_rlvr.sandbox_docker import OfflineSandbox
-        return load_local_task(task_name), dest, OfflineSandbox(dest)
-    if kind == "snowflake":
-        from elt_rlvr.destinations.snowflake import SnowflakeDestination
-        from elt_rlvr.sandbox_docker import GuardedSandbox
-        from elt_rlvr.tasks import load_official_task
-        dest = SnowflakeDestination(runs, mode=mode, isolation=isolation, agent_password_key=agent_password_key)
-        task = load_official_task(task_name, mode=mode, expected_root=SnowflakeDestination.gt_root())
-        return task, dest, GuardedSandbox(dest, mode)
-    raise ValueError(f"unknown backend {kind}")
+    if kind not in KINDS:
+        raise ValueError(f"unknown backend {kind}")
+    return KINDS[kind](task_name, mode, Path(runs), isolation=isolation, agent_password_key=agent_password_key)

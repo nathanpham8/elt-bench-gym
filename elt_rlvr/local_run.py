@@ -2,6 +2,7 @@
 
     python -m elt_rlvr.local_run            # plain processes in runs/
     python -m elt_rlvr.local_run --docker   # each attempt in a container with no network
+    python -m elt_rlvr.local_run --kind local_postgres   # the same attempts on Postgres (needs Docker and dbt-postgres)
 """
 
 from __future__ import annotations
@@ -10,19 +11,21 @@ import argparse
 import json
 from pathlib import Path
 
-from elt_rlvr.destinations.duckdb import DuckDBDestination
+from elt_rlvr.backends import backend
 from elt_rlvr.episode import run_attempt
 from elt_rlvr.reward import recompute, table_score
 from elt_rlvr.scripted import ATTEMPTS, act_for
 from elt_rlvr.settings import RewardSettings
-from elt_rlvr.tasks import REPO, load_local_task
+from elt_rlvr.tasks import REPO
 
 
-def run_all(runs: Path, docker: bool = False, names=None) -> dict[str, dict]:
-    from elt_rlvr.sandbox import DockerSandbox, LocalSandbox
-    dest = DuckDBDestination(runs)
-    sandbox = (DockerSandbox if docker else LocalSandbox)(dest)
-    task = load_local_task("wall_fasteners")
+def run_all(runs: Path, docker: bool = False, names=None, kind: str = "local") -> dict[str, dict]:
+    """`kind` is one of elt_rlvr.backends.KINDS whose attempts run as plain processes. `docker` swaps its sandbox
+    for one container per command with no network (the image holds dbt for DuckDB only)."""
+    task, dest, sandbox = backend(kind, "wall_fasteners", "transform_only", Path(runs))
+    if docker:
+        from elt_rlvr.sandbox import DockerSandbox
+        sandbox = DockerSandbox(dest)
     log = Path(runs) / "run_log.jsonl"
     return {n: run_attempt(task, dest, sandbox, act_for(n), log=log) for n in (names or ATTEMPTS)}
 
@@ -43,5 +46,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--docker", action="store_true")
     ap.add_argument("--runs", type=Path, default=REPO / "runs")
+    ap.add_argument("--kind", default="local", choices=["local", "local_postgres"])
     args = ap.parse_args()
-    print(summary(run_all(args.runs, args.docker)))
+    print(summary(run_all(args.runs, args.docker, kind=args.kind)))

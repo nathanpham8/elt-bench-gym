@@ -31,7 +31,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 from compare_credit import group_of, turn_cap  # noqa: E402
 
 from elt_rlvr import redact  # noqa: E402
-from elt_rlvr.backends import backend  # noqa: E402
+from elt_rlvr.backends import ISOLATION_KINDS, backend  # noqa: E402
 from elt_rlvr.episode import REBUILD_OUTCOMES, _rebuild, find_project  # noqa: E402
 from elt_rlvr.grader import Grader  # noqa: E402
 from elt_rlvr.reward import gated, transform_score  # noqa: E402
@@ -154,7 +154,7 @@ def main() -> None:
     backends = {}
     for name in sorted({e["task"] for e in with_project}):
         kind = kind_of(name)
-        more = {"isolation": args.isolation, "agent_password_key": args.agent_password_key} if kind == "snowflake" else {}
+        more = {"isolation": args.isolation, "agent_password_key": args.agent_password_key} if kind in ISOLATION_KINDS else {}
         backends[name] = backend(kind, name, "transform_only", out / "runs", **more)
 
     def one(entry: dict) -> dict:

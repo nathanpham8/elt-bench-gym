@@ -61,7 +61,7 @@ def _setup(task: Task, dest: Destination, sandbox, full=None) -> tuple[Area, dic
         # transform-only: the source tables are there from the start and must still be the same at the end.
         # full mode: the area starts empty; loading the sources is the attempt's job (the load score checks it).
         before = {}
-        if getattr(dest, "mode", "transform_only") == "transform_only":
+        if dest.mode == "transform_only":
             before = dest.fingerprint(area, sorted(task.source_rows))
             bad = [t for t, v in before.items() if len(v) != 64]
             if bad:
@@ -335,7 +335,7 @@ class Attempt:
         from elt_rlvr.backends import backend
         task, dest, sandbox = backend(self.dest.name, self.task.name, "transform_only", self.dest.runs,
                                       **self.dest.options())
-        if not getattr(dest, "has_template", lambda task: True)(task):
+        if not dest.has_template(task):
             # the rerun needs the task's source tables already loaded: without a template there is nothing to run on
             return {"status": "not run", "reason": "no transform-only template for this task "
                                                    "(scripts/setup/make_snowflake_template.py makes one)"}

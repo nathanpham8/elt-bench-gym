@@ -67,6 +67,9 @@ def _lit(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 
 
+_ENDPOINTS: dict[str, list] = {}  # account -> its SQL endpoints
+
+
 def _warehouse_module():
     from elt_rlvr.elt_bench import common
     return common("warehouse")
@@ -177,8 +180,35 @@ class SnowflakeDestination(Destination):
         return self.login["SNOWFLAKE_AGENT_USER"]
 
     def network_endpoints(self) -> list[tuple[str, int]]:
-        from elt_rlvr.network import snowflake_endpoints
-        return snowflake_endpoints(self.login)
+        """The account's SQL endpoints, from SYSTEM$ALLOWLIST() (ELT-Bench's discover_snowflake_endpoints). Asked
+        once per process with the grader's token: fixed per account."""
+        account = self.login["SNOWFLAKE_ACCOUNT"]
+        if account not in _ENDPOINTS:
+            from elt_rlvr.elt_bench import common
+            policy = common("network_policy")
+            try:
+                _ENDPOINTS[account] = policy.discover_snowflake_endpoints({
+                    **{k: v for k, v in self.grader_credential().items() if k in ("account", "user", "password")},
+                    "_connection_role": self.grader_role, "_connection_warehouse": self.login.get("SNOWFLAKE_WAREHOUSE")})
+            except policy.NetworkPolicyError as e:
+                raise DestinationDown(f"cannot build the network allow-list: {e}") from None
+        return _ENDPOINTS[account]
+
+    def grader_credential(self) -> dict:
+        """The grader's login in the shape of ELT-Bench's snowflake_credential.json, for ELT-Bench's own code
+        (prepare_destination, the stored-reference content checker). Holds a secret: write it only to a 0600 file."""
+        return {"account": self.login["SNOWFLAKE_ACCOUNT"], "user": self.login["SNOWFLAKE_GRADER_USER"],
+                "password": self.login["SNOWFLAKE_GRADER_PAT"], "role": self.grader_role,
+                "warehouse": self.login.get("SNOWFLAKE_WAREHOUSE")}
+
+    def live_attempts(self, min_age_minutes: float) -> set[str]:
+        """The 8-character ids of attempts whose database exists and is younger than this. What full mode's sweep
+        leaves alone outside the warehouse (Airbyte workspaces, source logins)."""
+        import datetime
+        now = datetime.datetime.now(datetime.timezone.utc)
+        with self._grader() as con:
+            rows = con.cursor().execute("show databases like 'ATTEMPT\\_%'").fetchall()
+        return {r[1].rsplit("_", 1)[-1].lower() for r in rows if (now - r[0]).total_seconds() < 60 * min_age_minutes}
 
     # ---- connections
 
@@ -377,9 +407,7 @@ class SnowflakeDestination(Destination):
             cred = d / "grader.json"
             fd = os.open(cred, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as f:
-                json.dump({"account": self.login["SNOWFLAKE_ACCOUNT"], "user": self.login["SNOWFLAKE_GRADER_USER"],
-                           "password": self.login["SNOWFLAKE_GRADER_PAT"], "role": self.grader_role,
-                           "warehouse": self.login.get("SNOWFLAKE_WAREHOUSE")}, f)
+                json.dump(self.grader_credential(), f)
             source = self.template(task) if self.mode == "transform_only" else None
             _warehouse_module().prepare_destination("snowflake", d, credential_path=cred, source_database=source)
 

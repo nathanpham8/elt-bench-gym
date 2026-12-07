@@ -30,8 +30,9 @@ from tinker_cookbook.rl.rollouts import do_single_rollout  # noqa: E402
 
 from elt_rlvr.env import MODEL, RENDERER, InvalidAttempt, Limits, backend, build_env  # noqa: E402
 from elt_rlvr.episode import Attempt  # noqa: E402
-from elt_rlvr.backends import HostBackendRefused, refuse_host_for_model  # noqa: E402
+from elt_rlvr.backends import KINDS, HostBackendRefused, refuse_host_for_model  # noqa: E402
 from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION, PRICE  # noqa: E402
+from elt_rlvr.summary import summary  # noqa: E402
 
 
 class Counting(TokenCompleter):
@@ -62,11 +63,33 @@ def load_env_file() -> None:
             os.environ.setdefault(k, v.strip().strip('"').strip("'"))
 
 
+def closing_lines(report: dict, usage: dict, task: str, keep_loaded: bool = False,
+                  run_dir: Path | None = None) -> list[str]:
+    """Everything printed after an attempt: the report's main fields, the token counts, the per-turn table and, last,
+    the result in plain words (elt_rlvr.summary). Reads the report and the usage; changes neither."""
+    lines = [json.dumps({k: report.get(k) for k in (
+        "attempt_id", "status", "invalid_reason", "mode", "reward", "load", "transform", "gated", "gate", "stop_reason",
+        "submitted", "turns", "built", "reply_errors", "context_overflow", "flags", "seconds")}, indent=1, default=str)]
+    if keep_loaded:
+        kept = report.get("kept_database")
+        lines.append(f"kept database: {kept}\nmake the template from it: python scripts/setup/make_snowflake_template.py "
+                     f"{task} --from {kept}" if kept else
+                     "kept database: none (the load score was not 1, a gate fired, or it could not be kept)")
+    lines.append(json.dumps({k: v for k, v in usage.items() if k != "per_turn"}, indent=1))
+    lines.append("turn  context  cached  reply  tool_output")
+    for n, t in enumerate(usage.get("per_turn", []), 1):
+        lines.append(f"{n:4} {t['prompt']:8} {t['cached']:7} {t['sampled']:6} {t.get('tool_output', 0):12}")
+    lines += ["", summary(report)]
+    if run_dir is not None:
+        lines.append(f"  report     {run_dir / 'report.json'}")
+    return lines
+
+
 async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--task", default="human_resources")
     ap.add_argument("--mode", default="transform_only", choices=["transform_only", "full"])
-    ap.add_argument("--backend", default="snowflake", choices=["snowflake", "local", "local_container"])
+    ap.add_argument("--backend", default="snowflake", choices=list(KINDS))
     ap.add_argument("--max-turns", type=int, default=Limits().max_turns)
     ap.add_argument("--wall-clock-minutes", type=float, default=Limits().wall_clock_seconds / 60)
     ap.add_argument("--runs", type=Path, default=REPO / "runs")
@@ -128,18 +151,8 @@ async def main() -> int:
                 usage["per_turn"][turn]["tool_output"] = usage["per_turn"][turn].get("tool_output", 0) + tokens
         if attempt.area is not None:
             (attempt.area.run_dir / "usage.json").write_text(json.dumps(usage, indent=1))
-        print(json.dumps({k: report.get(k) for k in (
-            "attempt_id", "status", "invalid_reason", "mode", "reward", "load", "transform", "gated", "gate", "stop_reason",
-            "submitted", "turns", "built", "reply_errors", "context_overflow", "flags", "seconds")}, indent=1, default=str))
-        if args.keep_loaded_database:
-            kept = report.get("kept_database")
-            print(f"kept database: {kept}\nmake the template from it: python scripts/setup/make_snowflake_template.py "
-                  f"{args.task} --from {kept}" if kept else
-                  "kept database: none (the load score was not 1, a gate fired, or it could not be kept)")
-        print(json.dumps({k: v for k, v in usage.items() if k != "per_turn"}, indent=1))
-        print("turn  context  cached  reply  tool_output")
-        for n, t in enumerate(usage["per_turn"], 1):
-            print(f"{n:4} {t['prompt']:8} {t['cached']:7} {t['sampled']:6} {t.get('tool_output', 0):12}")
+        print("\n".join(closing_lines(report, usage, args.task, args.keep_loaded_database,
+                                      attempt.area.run_dir if attempt.area is not None else None)))
         return 0 if report.get("status") == "graded" else 2
     finally:
         # frees the area and the container if the attempt did not reach its normal end

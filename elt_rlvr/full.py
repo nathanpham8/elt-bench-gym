@@ -80,11 +80,7 @@ def sweep(dest, airbyte: ab.Airbyte, min_age_minutes: float = 90) -> dict:
     """Remove what crashed full-mode attempts left outside Snowflake: Airbyte workspaces named attempt_<id> with
     everything in them, and Postgres logins attempt_<id>. An attempt counts as alive, and is left alone, while its
     Snowflake database exists and is younger than min_age_minutes; call dest.sweep() for Snowflake itself."""
-    import datetime
-    now = datetime.datetime.now(datetime.timezone.utc)
-    with dest._grader() as con:
-        rows = con.cursor().execute("show databases like 'ATTEMPT\\_%'").fetchall()
-    live = {r[1].rsplit("_", 1)[-1].lower() for r in rows if (now - r[0]).total_seconds() < 60 * min_age_minutes}
+    live = dest.live_attempts(min_age_minutes)
     removed = {"workspaces": [], "postgres_logins": sources.stray_postgres_logins(live)}
     snapshot = airbyte.snapshot()
     for workspace, item in snapshot["workspaces"].items():
@@ -224,15 +220,13 @@ class FullMode:
 
     def _content(self, area: Area, out_dir: Path) -> dict:
         """{source table: the checker's verdict for it}, from its own output file."""
-        script, login = self._checker(), self.dest.login
+        script = self._checker()
         folder = f"elt_rlvr_{area.attempt_id}"
         result = script.parent / "agent_results" / folder
         with tempfile.TemporaryDirectory() as tmp:
             credential = Path(tmp) / "grader.json"
             with os.fdopen(os.open(credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-                json.dump({"account": login["SNOWFLAKE_ACCOUNT"], "user": login["SNOWFLAKE_GRADER_USER"],
-                           "password": login["SNOWFLAKE_GRADER_PAT"], "role": self.dest.grader_role,
-                           "warehouse": login.get("SNOWFLAKE_WAREHOUSE")}, f)
+                json.dump(self.dest.grader_credential(), f)  # in the shape ELT-Bench's checker reads
             try:
                 p = subprocess.run([sys.executable, "-W", "ignore", str(script), "evaluate", "--database", area.database,
                                     "--folder", folder, "--only", self.task.name, "--credential", str(credential),

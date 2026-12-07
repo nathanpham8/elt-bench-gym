@@ -54,7 +54,7 @@ from tinker_cookbook.rl.rollout_strategy import RolloutResult, RolloutStrategy
 from tinker_cookbook.utils.misc_utils import all_same
 
 from elt_rlvr import redact
-from elt_rlvr.backends import refuse_host_for_model
+from elt_rlvr.backends import ISOLATION_KINDS, refuse_host_for_model
 from elt_rlvr.env import MODEL, RENDERER, EltEnvGroupBuilder, InvalidAttempt, Limits
 from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION, PRICE, RewardSettings
 from elt_rlvr.tasks import REPO
@@ -342,7 +342,7 @@ def group_record(builder: RecordedGroupBuilder, trajectories: list, envs: list, 
     training = {"examples": len(data), "tokens": tokens, "longest_example": max((max(e) for e in examples if e), default=0),
                 "dollars_at_list_price": round(tokens * PRICE["trained"] / 1e6, 4)}
     return {"batch": builder.batch, "group": builder.group, "task": builder.task_name, "mode": builder.mode,
-            "kind": builder.kind, "isolation": builder.isolation if builder.kind == "snowflake" else "not_applicable",
+            "kind": builder.kind, "isolation": builder.isolation if builder.kind in ISOLATION_KINDS else "not_applicable",
             # group_size: the attempts the loop trains on (the valid ones). attempts_started: the group as asked for.
             "group_size": len(rewards), "attempts_started": len(rewards) + len(invalid),
             "rewards": rewards, "reward_mean": sum(rewards) / len(rewards) if rewards else None,

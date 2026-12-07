@@ -799,3 +799,29 @@ on human_resources, 8 on wall_fasteners). The default stays the column rule.
   so the three syncs succeeded and wrote raw tables only; no source table was in the task's schema, the load score
   was 0, and the attempt ran out of context at turn 71. Nothing of ours failed. Changed: the README now says that
   a reward is one draw and lists the seven full-mode rewards on record (1, 1, 0.8, 0.2, -0.1, -0.1, -0.1).
+
+### A third warehouse to test the interface, and what a rollout prints at the end (2026-12-06)
+
+- Expected: adding a warehouse means one class under `elt_rlvr/destinations/` and one line of registration. Tested
+  by adding Postgres for the local task, transform-only, with a limit of 90 minutes.
+- Saw: it held. 7 minutes on the clock to a passing contract test. 346 lines in `destinations/postgres.py`, 13 lines
+  in `backends.py`, an option in the score table, a requirements file. No line changed in the grader, the reward,
+  the episode, the environment, the sandboxes or the training code. The seven scripted attempts score exactly as on
+  DuckDB with the same SQL and the same answer key, and the rebuild check says "same".
+- Saw also, each a place where the code was shaped by the warehouses it already had (`docs/adding_a_warehouse.md`):
+  the task's SQL names its database (`elt.<task>.<table>`), which on Postgres forced a server per attempt; the
+  task's `config.yaml` describes one warehouse; the attempt image holds one dbt adapter, so Postgres attempts run as
+  plain processes only and the kind is refused for a model; a Unix socket path has a length limit.
+- The answer key held across dialects for reasons particular to this task: the comparator's numeric tolerance, and
+  source data in which the solution's one integer division has no remainder. Postgres truncates an integer division
+  and DuckDB does not, so on other data the same SQL would give different answers.
+- Before that, a list of every warehouse-specific reference outside `destinations/`. Moved behind the interface:
+  the Snowflake endpoint lookup, the grader credential in ELT-Bench's shape and the query for live attempt databases
+  (they were in `network.py` and `full.py`); `mode`, `has_template` and `runs`, which the episode read with
+  `getattr`, are declared in `base.py`; the backend kinds are one table (`backends.KINDS`) that every script reads.
+  Left where they are: `snowflake_login.py`, the secret names in `redact.py`, the object names in `audit.py`, and
+  the rest of full mode, which is ELT-Bench's Snowflake load check from end to end.
+- Changed: `scripts/run_rollout.py` now ends with the result in plain words (`elt_rlvr/summary.py`): the reward, the
+  load and transform parts, how the attempt ended, and for each part that is not full, why. Before, the last thing
+  printed was the per-turn token table, and the reason for a 0 had to be read out of `report.json`. Printing only:
+  no score and no report field changed.

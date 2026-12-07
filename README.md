@@ -47,9 +47,10 @@ export ELT_BENCH_DIR=/path/to/ELT-Bench
 .venv-tinker/bin/python scripts/run_rollout.py --task human_resources --mode full --max-turns 100
 ```
 
-It prints the reward with its load and transform parts and leaves `runs/<attempt id>/report.json`. If the Snowflake
-account refuses password logins for service users, add `--agent-password-key <NAME>`, where `<NAME>` is an
-environment variable that holds a token for the agent user (below).
+It ends with the result in plain words: the reward, the load and transform parts, how the attempt ended, and why
+any part is not full. It leaves `runs/<attempt id>/report.json`. If the Snowflake account refuses password logins
+for service users, add `--agent-password-key <NAME>`, where `<NAME>` is an environment variable that holds a token
+for the agent user (below).
 
 **3. One RL step.** One batch is one step: a group of attempts sampled with the current weights, each graded by
 execution, one optimizer step on Tinker. Three ways, the first needs no warehouse account at all:
@@ -106,8 +107,9 @@ python3.11 -m venv .venv && .venv/bin/pip install -r requirements-local.txt
 No `python3.11` on the machine (Ubuntu 24.04 ships 3.12)? With [uv](https://docs.astral.sh/uv/), replace the second
 line by `uv venv --python 3.11 .venv && uv pip install -p .venv -r requirements-local.txt`. The rest is the same.
 
-Tests that need credentials, Docker mode or tinker-cookbook skip themselves: expect about 143 passed and 68
-skipped, and with `--docker` about 154 passed and 57 skipped.
+Tests that need credentials, Docker mode, tinker-cookbook or the optional Postgres requirements skip themselves:
+expect about 151 passed and 84 skipped, and with `--docker` about 162 passed and 73 skipped. With
+`requirements-postgres.txt` installed and Docker running, the plain run is 177 passed and 69 skipped.
 
 What each mode proves:
 
@@ -135,14 +137,24 @@ numbers are invented. No official task's solution is in this repository.
 | tamper_source | the oracle, plus one change to a source table | 0 |
 | answer_key_view | a view that reads the answer key file | 0 |
 
+## Adding a warehouse
+
+A warehouse is one class behind one interface. To test that, Postgres was added as a third one (2026-12-06): a
+throwaway server per attempt, 346 lines under `elt_rlvr/destinations/`, one function and one line of registration,
+and no change to the grader, the reward, the episode, the environment or the training code. The seven scripted
+attempts score on it exactly as on DuckDB (`python -m elt_rlvr.local_run --kind local_postgres`, after
+`pip install -r requirements-postgres.txt`; it needs Docker). [`docs/adding_a_warehouse.md`](docs/adding_a_warehouse.md)
+has the methods to implement, a class to copy, the files to touch, what a new warehouse needs from ELT-Bench itself,
+and why Databricks is the natural next one.
+
 ## How grading works
 
 `loader -> Task -> destination.create -> attempt -> grader -> report -> reward`
 
 - `elt_rlvr/tasks.py` reads a task. What the attempt may see comes from an allow-list. The answer key is read in one
   place only.
-- `elt_rlvr/destinations/` holds one class per warehouse behind one interface (`base.py`): DuckDB and
-  Snowflake. Every read of an attempt's DuckDB file goes through a copy that cannot open any other file, because a
+- `elt_rlvr/destinations/` holds one class per warehouse behind one interface (`base.py`): DuckDB, Snowflake
+  and Postgres. Every read of an attempt's DuckDB file goes through a copy that cannot open any other file, because a
   view left in the warehouse runs inside the grader when the grader reads it.
 - `elt_rlvr/grader.py` compares each table with ELT-Bench's `check_corretness`, after `sort_by_keys`, both sides read
   through a CSV as text, as the official evaluator does. It refuses a different version of that file.
@@ -209,8 +221,8 @@ The kept database is outside the names the sweeps remove (`ATTEMPT_*`), so it st
 was below 1, nothing is kept and the command says so: run it again. The template script refuses to replace a
 template that exists. Full mode needs no template.
 
-The whole test suite with credentials, on our own setup (both isolation modes, full mode, Docker): 266 tests in
-about 60 minutes.
+The whole test suite with credentials, on our own setup (both isolation modes, full mode, Docker): 301 tests in
+about 61 minutes (with `requirements-postgres.txt` installed too).
 
 ```bash
 .venv-tinker/bin/python -m pytest tests --docker
@@ -343,6 +355,7 @@ run time (`elt_rlvr/elt_bench.py`), with the two evaluation files pinned by hash
 | `destinations/base.py` | | | The warehouse interface, so a warehouse is one class. |
 | `destinations/snowflake.py` | | `prepare_destination` (makes the attempt's database), `adapt_prompt` | A database per attempt, the two isolation modes, ending access before grading, the sweep, the query audit. |
 | `destinations/duckdb.py` | | | The local warehouse: one file per attempt, read through a guarded copy. |
+| `destinations/postgres.py`, `destinations/template.py` | | | A third warehouse, added to test the interface: one throwaway server per attempt. A class to copy for the next one. |
 | `sandbox_docker.py`, `network.py` | the method names of `SandboxInterface` | the task image (both Dockerfiles), `ContainerNetworkGuard`, the Snowflake endpoint discovery | The allow-list (no model API, no flat-file host) and the offline container for the local task. |
 | `sandbox.py` | | | Sandboxes for scripted local attempts. |
 | `tasks.py` | | the task files and their format | The loader, and the allow-list of what an attempt may see. |
@@ -367,5 +380,6 @@ run time (`elt_rlvr/elt_bench.py`), with the two evaluation files pinned by hash
 - `scripts/setup/`: setup for the full benchmark (Snowflake, Airbyte). `scripts/up.sh` brings the machine back after a restart.
 - `docs/design.md`: design decisions. `docs/findings.md`: what we expected, what we saw, what we changed.
   `docs/isolation.md`: the two isolation modes and what each needs. `docs/training.md`: the training command.
+  `docs/adding_a_warehouse.md`: the destination interface and how Postgres was added.
 
 ELT-Bench is licensed CC BY-SA 4.0. It is cloned at setup rather than copied into this repository.

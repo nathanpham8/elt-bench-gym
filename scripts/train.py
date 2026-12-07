@@ -42,7 +42,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from elt_rlvr import train  # noqa: E402
-from elt_rlvr.backends import HostBackendRefused, refuse_host_for_model  # noqa: E402
+from elt_rlvr.backends import ISOLATION_KINDS, KINDS, HostBackendRefused, refuse_host_for_model  # noqa: E402
 from elt_rlvr.settings import ISOLATION  # noqa: E402
 
 
@@ -62,7 +62,7 @@ def main() -> int:
     ap.add_argument("--max-turns", type=int, default=d.max_turns, help="turn cap per attempt")
     ap.add_argument("--wall-clock-minutes", type=float, default=d.wall_clock_minutes, help="time cap per attempt")
     ap.add_argument("--task", default=d.task)
-    ap.add_argument("--kind", default=d.kind, choices=["snowflake", "local", "local_container"])
+    ap.add_argument("--kind", default=d.kind, choices=list(KINDS))
     ap.add_argument("--mode", default=d.mode, choices=["transform_only", "full"],
                     help="full: the attempt also loads the sources through Airbyte (Snowflake only). The attempts of a "
                          "full-mode group run one after another, because they share Airbyte")
@@ -129,7 +129,7 @@ def main() -> int:
     config = train.config(run)
     if args.dry_run:
         dataset, _ = asyncio.run(config.dataset_builder())
-        shown = {**asdict(run), "isolation": run.isolation if run.kind == "snowflake" else "not_applicable"}
+        shown = {**asdict(run), "isolation": run.isolation if run.kind in ISOLATION_KINDS else "not_applicable"}
         print(json.dumps({**shown, "model": config.model_name, "renderer": config.renderer_name,
                           "loss_fn": config.loss_fn, "lora_rank": config.lora_rank, "learning_rate": config.learning_rate,
                           "max_tokens_per_turn": config.max_tokens, "temperature": config.temperature,

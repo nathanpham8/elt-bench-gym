@@ -133,15 +133,16 @@ def _build(name: str, files: dict[str, bytes], keys: dict, rows: dict, expected_
     return task
 
 
-def load_local_task(name: str, root: Path = REPO / "tasks") -> Task:
-    """One of our own tasks: tasks/<name>/{agent,grader,source_data}."""
+def load_local_task(name: str, root: Path = REPO / "tasks", answer_key: str = "gt_duckdb") -> Task:
+    """One of our own tasks: tasks/<name>/{agent,grader,source_data}. `answer_key` names the folder under grader/
+    that holds the expected tables; ours was computed on DuckDB (scripts/checks/build_expected.py)."""
     d = root / name
     if not d.is_dir():
         raise TaskError(f"no task folder {d}")
     files = _read_allowed({a: d / "agent" / a for a in AGENT_ALLOWED})
     keys = json.loads((d / "grader/sort_key.json").read_text())[name]
     rows = json.loads((d / "grader/table.json").read_text())[name]
-    return _build(name, files, keys, rows, d / "grader/gt_duckdb", d / "source_data", d / "grader/sql" / name)
+    return _build(name, files, keys, rows, d / "grader" / answer_key, d / "source_data", d / "grader/sql" / name)
 
 
 def load_official_task(name: str, warehouse: str = "snowflake", root: Path | None = None,

@@ -1,7 +1,9 @@
 """The same interface tests on every warehouse. Snowflake runs only with credentials (.env), the template database and
-ELT-Bench's ground truth; otherwise it is skipped, so the local test stays credential-free.
+ELT-Bench's ground truth; otherwise it is skipped, so the local test stays credential-free. Postgres runs only with
+Docker and requirements-postgres.txt (its server is a throwaway container); otherwise it is skipped too.
 
     pytest tests/test_destination_contract.py -k snowflake    # credentialed
+    pytest tests/test_destination_contract.py -k postgres     # Docker, no credentials
 """
 
 import json
@@ -43,6 +45,27 @@ class DuckAdapter:
     def run(self, area, sql):
         with duckdb.connect(str(area.run_dir / "area/elt.duckdb")) as con:
             con.execute(f"use {area.task}; {sql}")
+
+
+class PostgresAdapter(DuckAdapter):
+    """The same statements as DuckDB: none of them is dialect-specific. Run with the attempt's own login."""
+    name = "postgres"
+
+    def __init__(self, tmp):
+        pytest.importorskip("psycopg2", reason="requirements-postgres.txt is not installed")
+        pytest.importorskip("dbt.adapters.postgres", reason="requirements-postgres.txt is not installed")
+        from elt_rlvr.destinations.postgres import PostgresDestination
+        self.task = load_local_task("wall_fasteners")
+        self.dest = PostgresDestination(tmp / "runs", read_seconds=2)
+        try:
+            self.dest.health(self.task)
+        except DestinationDown as e:
+            pytest.skip(f"Postgres not available: {e}")
+
+    def run(self, area, sql):
+        with self.dest.connect_as_attempt(area) as con, con.cursor() as cur:
+            cur.execute(sql)
+            con.commit()
 
 
 EMP = ("_AIRBYTE_RAW_ID, _AIRBYTE_EXTRACTED_AT, _AIRBYTE_META, _AIRBYTE_GENERATION_ID, SSN, GENDER, {salary}, "
@@ -87,9 +110,12 @@ class SnowAdapter:
                 cur.execute(stmt)
 
 
-@pytest.fixture(params=["duckdb", "snowflake"])
+ADAPTERS = {"duckdb": DuckAdapter, "snowflake": SnowAdapter, "postgres": PostgresAdapter}
+
+
+@pytest.fixture(params=list(ADAPTERS))
 def ad(request, tmp_path):
-    return (DuckAdapter if request.param == "duckdb" else SnowAdapter)(tmp_path)
+    return ADAPTERS[request.param](tmp_path)
 
 
 @pytest.fixture
@@ -384,3 +410,18 @@ def test_oracle_and_do_nothing_attempts_on_snowflake(sf, tmp_path):
     for r in (good, nothing):
         with dest._grader() as con:
             assert not con.cursor().execute(f"show databases like 'ATTEMPT_{r['attempt_id'].upper()}'").fetchall()
+
+
+def test_the_template_to_copy_covers_the_whole_interface():
+    """docs/adding_a_warehouse.md tells the reader to copy destinations/template.py: it must name every method a
+    destination has to implement, with the same arguments, and stay a real Destination."""
+    import inspect
+
+    from elt_rlvr.destinations.base import Destination
+    from elt_rlvr.destinations.template import TemplateDestination
+    assert not TemplateDestination.__abstractmethods__ and isinstance(TemplateDestination(), Destination)
+    for name in Destination.__abstractmethods__ | {"columns", "seal", "mounts", "network_endpoints", "has_template"}:
+        ours, theirs = getattr(TemplateDestination, name), getattr(Destination, name)
+        assert name in vars(TemplateDestination), f"the template does not show {name}"
+        assert inspect.signature(ours) == inspect.signature(theirs), name
+        assert inspect.getdoc(ours)

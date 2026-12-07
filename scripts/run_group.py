@@ -30,7 +30,7 @@ from tinker_cookbook.rl.rollouts import do_single_rollout  # noqa: E402
 
 from elt_rlvr import redact  # noqa: E402
 from elt_rlvr.env import MODEL, EltEnvGroupBuilder, InvalidAttempt, Limits  # noqa: E402
-from elt_rlvr.backends import HostBackendRefused, refuse_host_for_model  # noqa: E402
+from elt_rlvr.backends import ISOLATION_KINDS, KINDS, HostBackendRefused, refuse_host_for_model  # noqa: E402
 from elt_rlvr.settings import DEFAULT_ISOLATION, ISOLATION  # noqa: E402
 
 
@@ -76,7 +76,7 @@ async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--task", default="human_resources")
     ap.add_argument("--mode", default="transform_only", choices=["transform_only"])  # full mode runs one at a time
-    ap.add_argument("--kind", default="snowflake", choices=["snowflake", "local", "local_container"])
+    ap.add_argument("--kind", default="snowflake", choices=list(KINDS))
     ap.add_argument("--group-size", type=int, default=8)
     ap.add_argument("--max-turns", type=int, default=Limits().max_turns)
     ap.add_argument("--wall-clock-minutes", type=float, default=Limits().wall_clock_seconds / 60)
@@ -122,7 +122,7 @@ async def main() -> int:
     summary = {
         "task": args.task, "mode": args.mode, "model": MODEL, "group_size": args.group_size, "limits": limits.__dict__,
         "sampled_from": args.model_path or "the base model, no adapter",
-        "isolation": args.isolation if args.kind == "snowflake" else "not_applicable",
+        "isolation": args.isolation if args.kind in ISOLATION_KINDS else "not_applicable",
         "wall_clock_seconds": round(wall, 1), "setup_seconds": round(setup_seconds, 1),
         "graded": sum(r["status"] == "graded" for r in results), "invalid_or_failed": sum(r["status"] != "graded" for r in results),
         "rewards": rewards,

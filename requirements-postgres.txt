@@ -1,0 +1,3 @@
+# Optional: the Postgres destination (docs/adding_a_warehouse.md). Its tests skip themselves without it.
+-r requirements-local.txt
+dbt-postgres==1.11.0
