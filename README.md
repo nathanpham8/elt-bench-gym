@@ -47,6 +47,12 @@ export ELT_BENCH_DIR=/path/to/ELT-Bench
 .venv-tinker/bin/python scripts/run_rollout.py --task human_resources --mode full --max-turns 100
 ```
 
+Run the same command with `--dry-run` first: it is free and takes under a minute. It starts a real attempt and
+frees it without calling the model, so it checks the grader's Snowflake login, Airbyte, the task's sources,
+ELT-Bench's checker file, the attempt's database, its Airbyte workspace, and the container with its network guard,
+and it prints the first prompt. It does not check the agent's Snowflake login or the Tinker key. If the agent login
+is refused, the attempt spends its turns and ends near 0, with a summary that says the tables were not built.
+
 It ends with the result in plain words: the reward, the load and transform parts, how the attempt ended, and why
 any part is not full. It leaves `runs/<attempt id>/report.json`. If the Snowflake account refuses password logins
 for service users, add `--agent-password-key <NAME>`, where `<NAME>` is an environment variable that holds a token
@@ -248,7 +254,7 @@ and frees everything. The model attempt (transform-only, 40 turns) costs $0.05 t
 prints the token counts per turn and leaves `runs/<attempt id>/report.json` (with the reward), `transcript.json`
 and `usage.json`. At 40 turns an attempt often reaches the turn cap before its tables exist and scores 0; with
 `--max-turns 80` all 8 attempts of one group finished and scored 1, at about $0.16 each. Add `--mode full` for the
-full pipeline (Airbyte too; about $0.30 at 100 turns).
+full pipeline (Airbyte too; about $0.27 at 100 turns).
 
 If the Snowflake account refuses password logins for service users (newer accounts do), the stock password in the
 task's `config.yaml` cannot log in. Put a token for the agent user in the environment and name it:
