@@ -21,6 +21,15 @@ Also reported, with no threshold: per batch the mean reward under each rule, the
 loop's entropy, the cost and whether the batch trained; for the whole run the rebuild check's outcomes and every
 count of the shortcut log; every attempt with reward 0 or below. A plot of batch mean and pass rate is saved as SVG.
 Output: <out>/analysis.json, analysis.md and plot.svg (default <run folder>/analysis).
+
+A figure of several runs on one chart, instead of the analysis:
+
+    python scripts/analyze_run.py <run folder> --compare <run folder> [...] --figure <file.png>
+
+It draws the mean reward of each batch under the cell rule against the batch number, one line per run, labelled
+"Run 1", "Run 2" in the order given, with the reward axis from 0 to 1. It writes the PNG and prints the numbers it
+drew, and nothing else: no analysis file is written. The picture holds batch means only, so it may be saved inside
+the repository. It needs matplotlib (requirements-tinker.txt).
 """
 
 from __future__ import annotations
@@ -342,12 +351,106 @@ def plot(result: dict) -> str:
     return "\n".join(out)
 
 
+# ---- several runs on one chart
+
+FIGURE_RULE = "cell_rule"
+# one colour per run, in this order (blue, orange, aqua, yellow: told apart with the common colour-vision
+# deficiencies when neighbours); the inks of the text and the grid
+RUN_COLOURS = ("#257de0", "#f47230", "#00b894", "#f2a600")
+INK, QUIET, GRID = "#191919", "#666666", "#e6e6e6"
+
+
+def figure_series(runs: list[Path]) -> list[dict]:
+    """Per run, in the order given: its label, its task, and the mean reward of each batch under FIGURE_RULE."""
+    if len(runs) > len(RUN_COLOURS):
+        raise SystemExit(f"{len(runs)} runs: the figure takes at most {len(RUN_COLOURS)}")
+    series = []
+    for number_, run in enumerate(runs, start=1):
+        record, attempts, batches = load(run)
+        points = [(b["batch"], b[FIGURE_RULE]) for b in batches if b[FIGURE_RULE] is not None]
+        if not points:
+            raise SystemExit(f"no valid attempt found under {run}")
+        series.append({"label": f"Run {number_}", "task": record.get("task"), "attempts": len(attempts),
+                       "batch": [b for b, _ in points], "mean_reward": [m for _, m in points]})
+    return series
+
+
+def figure(series: list[dict]):
+    """Mean reward per batch against batch number, one line per run, the reward axis from 0 to 1."""
+    from matplotlib.figure import Figure  # only this option needs matplotlib
+
+    fig = Figure(figsize=(7.5, 4.2), dpi=200, facecolor="white")
+    ax = fig.add_subplot()
+    last = max(max(s["batch"]) for s in series)
+    ends = sorted(s["mean_reward"][-1] for s in series)
+    # the label again at each line's end, so runs are not told apart by colour alone; left to the legend when two
+    # lines end too close for their labels to stand apart
+    end_labels = all(b - a >= 0.05 for a, b in zip(ends, ends[1:]))
+    for s, colour in zip(series, RUN_COLOURS):
+        ax.plot(s["batch"], s["mean_reward"], label=s["label"], color=colour, linewidth=2, marker="o", markersize=5.5,
+                markeredgecolor="white", markeredgewidth=1, solid_capstyle="round", solid_joinstyle="round",
+                clip_on=False, zorder=3)
+        if end_labels:
+            ax.annotate(s["label"], (s["batch"][-1], s["mean_reward"][-1]), xytext=(7, 0), textcoords="offset points",
+                        va="center", color=INK, fontsize=9, annotation_clip=False)
+    ax.set_ylim(0, 1)
+    ax.set_xlim(-0.5, last + 0.5)
+    ax.set_yticks([0, 0.25, 0.5, 0.75, 1])
+    ax.set_xticks(sorted({*range(0, last + 1, 5), last}))
+    ax.grid(axis="y", color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.spines["bottom"].set_color(GRID)
+    ax.tick_params(colors=QUIET, length=0, labelsize=9)
+    ax.set_xlabel("batch number", color=QUIET, fontsize=9)
+    ax.set_ylabel(f"mean reward of the batch ({NAMES[FIGURE_RULE]})", color=QUIET, fontsize=9)
+    tasks = ", ".join(sorted({str(s["task"]) for s in series}))
+    ax.set_title(f"{tasks}: mean reward per batch", loc="left", color=INK, fontsize=11)
+    ax.legend(loc="upper left", frameon=False, fontsize=9, labelcolor=INK, ncols=len(series))
+    fig.subplots_adjust(left=0.09, right=0.92, top=0.9, bottom=0.13)
+    return fig
+
+
+def figure_text(series: list[dict]) -> str:
+    """The numbers of the figure as a table: one row per batch, one column per run."""
+    by_run = [dict(zip(s["batch"], s["mean_reward"])) for s in series]
+    lines = ["| batch | " + " | ".join(s["label"] for s in series) + " |", "|---|" + "---|" * len(series)]
+    for batch in sorted({b for run in by_run for b in run}):
+        lines.append(f"| {batch} | " + " | ".join(number(run.get(batch)) for run in by_run) + " |")
+    return "\n".join(lines)
+
+
+def save_figure(runs: list[Path], path: Path) -> list[dict]:
+    series = figure_series(runs)
+    below = [(s["label"], b) for s in series for b, m in zip(s["batch"], s["mean_reward"]) if not 0 <= m <= 1]
+    if below:
+        raise SystemExit(f"batch means outside 0 to 1, which the figure's axis would cut off: {below}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    figure(series).savefig(path, format="png", metadata={"Software": None})
+    return series
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run", type=Path, help="a run folder written by scripts/train.py")
     parser.add_argument("--out", type=Path, default=None, help="where the result goes (default <run>/analysis)")
+    parser.add_argument("--figure", type=Path, default=None, metavar="PNG",
+                        help="instead of the analysis: draw mean reward per batch (cell rule) of this run and of "
+                             "every --compare run on one chart, save it here, and stop")
+    parser.add_argument("--compare", type=Path, nargs="+", default=[], metavar="RUN",
+                        help="more run folders for --figure, drawn as Run 2, Run 3, ...")
     args = parser.parse_args()
     run = args.run.expanduser().resolve()
+    if args.compare and not args.figure:
+        raise SystemExit("--compare is for --figure: name the PNG to write")
+    if args.figure:
+        path = args.figure.expanduser().resolve()
+        series = save_figure([run, *(r.expanduser().resolve() for r in args.compare)], path)
+        print(figure_text(series))
+        print(f"\nsaved: {path} (mean reward per batch, {NAMES[FIGURE_RULE]}; "
+              + "; ".join(f"{s['label']}: {len(s['batch'])} batches, {s['attempts']} valid attempts" for s in series) + ")")
+        return
     out = (args.out.expanduser().resolve() if args.out else run / "analysis")
     if REPO.resolve() in [out, *out.parents] and (REPO / "runs").resolve() not in [out, *out.parents]:
         raise SystemExit(f"{out} is inside the repository; use a folder outside it (or under runs/)")

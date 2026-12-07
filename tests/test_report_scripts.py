@@ -332,6 +332,55 @@ def _saved_run(folder, rewards_by_batch, not_trained=()):
         (folder / f"batch_{batch:06d}" / "group_0.json").write_text(json.dumps({"group": 0, "attempts": attempts}))
 
 
+def test_the_figure_draws_each_run_as_one_line_of_batch_means(tmp_path, capsys, monkeypatch):
+    pytest.importorskip("matplotlib")  # in requirements-tinker.txt; the credential-free set has no plotting library
+    ar = load("analyze_run")
+    first = [[0.0, 0.5, 1.0, 0.5], [0.5, 0.5, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]
+    second = [[0.0, 0.0, 0.5, 0.5], [0.0, 0.5, 0.5, 0.0], [1.0, 0.5, 0.0, 0.5], [0.5, 0.5, 1.0, 1.0]]
+    _saved_run(tmp_path / "first", first, not_trained=(2,))
+    _saved_run(tmp_path / "second", second)
+    series = ar.figure_series([tmp_path / "first", tmp_path / "second"])
+    # one entry per run, labelled by the order given; a batch that was sampled and not trained is still a point
+    assert [s["label"] for s in series] == ["Run 1", "Run 2"]
+    assert series[0]["batch"] == [0, 1, 2] and series[0]["mean_reward"] == pytest.approx([0.5, 0.75, 1.0])
+    assert series[1]["batch"] == [0, 1, 2, 3] and series[1]["mean_reward"] == pytest.approx([0.25, 0.25, 0.5, 0.75])
+    # the chart: one line per run with those numbers, the reward axis from 0 to 1, both names in the legend
+    axes = ar.figure(series).axes[0]
+    assert [line.get_label() for line in axes.lines] == ["Run 1", "Run 2"]
+    assert list(axes.lines[0].get_ydata()) == pytest.approx([0.5, 0.75, 1.0])
+    assert list(axes.lines[1].get_xdata()) == [0, 1, 2, 3]
+    assert axes.get_ylim() == (0, 1) and "cell rule" in axes.get_ylabel() and axes.get_xlabel() == "batch number"
+    assert [text.get_text() for text in axes.get_legend().get_texts()] == ["Run 1", "Run 2"]
+    assert axes.lines[0].get_color() != axes.lines[1].get_color()
+    assert sorted(text.get_text() for text in axes.texts) == ["Run 1", "Run 2"]  # named again at the line ends
+    # two runs that end at the same height: no labels at the ends, the legend names them
+    assert list(ar.figure([series[0], {**series[0], "label": "Run 2"}]).axes[0].texts) == []
+    # it is the cell rule that is drawn, also for a run trained on the other rule (there it is half)
+    assert ar.FIGURE_RULE == "cell_rule"
+    # the command: a PNG where asked, the numbers printed, no analysis folder; it may be inside the repository
+    png = tmp_path / "figures" / "two_runs.png"
+    monkeypatch.setattr("sys.argv", ["analyze_run.py", str(tmp_path / "first"), "--compare", str(tmp_path / "second"),
+                                     "--figure", str(png)])
+    ar.main()
+    out = capsys.readouterr().out
+    assert png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n") and png.stat().st_size > 10_000
+    assert "| batch | Run 1 | Run 2 |" in out and "| 3 | - | 0.750 |" in out and "| 2 | 1.000 | 0.500 |" in out
+    assert not (tmp_path / "first" / "analysis").exists() and not (tmp_path / "second" / "analysis").exists()
+    again = tmp_path / "again.png"
+    ar.save_figure([tmp_path / "first", tmp_path / "second"], again)
+    assert again.read_bytes() == png.read_bytes()  # the same records give the same file
+    # refused: --compare without a file to write, more runs than colours, a mean the axis would cut off
+    monkeypatch.setattr("sys.argv", ["analyze_run.py", str(tmp_path / "first"), "--compare", str(tmp_path / "second")])
+    with pytest.raises(SystemExit, match="--compare is for --figure"):
+        ar.main()
+    with pytest.raises(SystemExit, match="at most 4"):
+        ar.figure_series([tmp_path / "first"] * 5)
+    _saved_run(tmp_path / "below", [[-0.1, -0.1], [0.5, 0.5]])
+    with pytest.raises(SystemExit, match="outside 0 to 1"):
+        ar.save_figure([tmp_path / "below"], tmp_path / "below.png")
+    assert not (tmp_path / "below.png").exists()
+
+
 def test_analyze_run_applies_the_fixed_rule(tmp_path, capsys, monkeypatch):
     ar = load("analyze_run")
     assert ar.t_quantile(0.975, 29) == pytest.approx(2.045230, abs=1e-6)  # the published value

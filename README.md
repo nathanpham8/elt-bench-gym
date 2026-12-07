@@ -25,9 +25,9 @@ What a command costs is billed to that account. Costs below are at Tinker's list
 
 | | Requirement | Needs | Time and cost |
 |---|---|---|---|
-| 1 | Credential-free local integration test | Python 3.11, git, internet once | 4 to 6 minutes, free |
-| 2 | Credentialed rollout on an official task | a stock ELT-Bench setup, a Tinker key | 9 to 15 minutes, about $0.30 |
-| 3 | One Tinker RL step on execution-derived rewards | a Tinker key and Docker; for an official task also the stock setup | 7 to 12 minutes, $1.10 to $2.70 (the whole pipeline: 49 minutes, $2.06) |
+| 1 | Credential-free local integration test | Python 3.11, git, internet once | 4 to 5 minutes, free |
+| 2 | Credentialed rollout on an official task | a stock ELT-Bench setup, a Tinker key | 9 to 13 minutes, about $0.27 |
+| 3 | One Tinker RL step on execution-derived rewards | a Tinker key and Docker; for an official task also the stock setup | 7 to 12 minutes; $1.10 to $1.30 at 40 turns, about $2.65 at 80 turns (the whole pipeline: 49 minutes, $2.06) |
 
 **1. Local test.** No account or credential of any kind (details in "Local test" below).
 
@@ -68,8 +68,9 @@ execution, one optimizer step on Tinker. Three ways, the first needs no warehous
 
 (b) and (c) log in to Snowflake as requirement 2 does: on an account that refuses password logins, add the same
 `--agent-password-key <NAME>`. Add `--dry-run` to any of them to see the settings with no Tinker call and no cost.
-A group of 8 costs $1.10 to $1.30 at 40 turns and $2.20 to $2.70 at 80 turns; (c) took 49 minutes and cost $2.06
-for its group of 4. `--group-size 4` makes (b) cheaper (8 minutes, $0.52).
+A group of 8 costs $1.10 to $1.30 at 40 turns and about $2.65 at 80 turns (the mean of the 60 batches of the two
+30-batch runs; single batches ran up to $3.53); (c) took 49 minutes and cost $2.06 for its group of 4.
+`--group-size 4` makes (b) cheaper (8 minutes, $0.52).
 
 Walked from a fresh clone with these commands as written (2026-12-06, on an account that refuses passwords, so with
 `--agent-password-key`): requirement 1 passed in 4 minutes 22 seconds; requirement 2 took 9 minutes and cost $0.26;
@@ -99,7 +100,7 @@ kind.
 ```bash
 bash scripts/setup/clone_elt_bench.sh          # ELT-Bench at commit 3b068d5, into third_party/
 python3.11 -m venv .venv && .venv/bin/pip install -r requirements-local.txt
-.venv/bin/python -m pytest tests               # plain processes, about 5 minutes
+.venv/bin/python -m pytest tests               # plain processes, 4 to 5 minutes
 .venv/bin/python -m pytest tests --docker      # the same with each attempt in a container, about 5 minutes
 .venv/bin/python -m elt_rlvr.local_run         # the score table only
 ```
@@ -107,9 +108,9 @@ python3.11 -m venv .venv && .venv/bin/pip install -r requirements-local.txt
 No `python3.11` on the machine (Ubuntu 24.04 ships 3.12)? With [uv](https://docs.astral.sh/uv/), replace the second
 line by `uv venv --python 3.11 .venv && uv pip install -p .venv -r requirements-local.txt`. The rest is the same.
 
-Tests that need credentials, Docker mode, tinker-cookbook or the optional Postgres requirements skip themselves:
-expect about 155 passed and 84 skipped, and with `--docker` about 166 passed and 73 skipped. With
-`requirements-postgres.txt` installed and Docker running, the plain run is 182 passed and 69 skipped.
+Tests that need credentials, Docker mode, the packages of `requirements-tinker.txt` or the optional Postgres
+requirements skip themselves: expect about 155 passed and 85 skipped, and with `--docker` about 166 passed and 74
+skipped. With `requirements-postgres.txt` installed and Docker running, the plain run is 182 passed and 70 skipped.
 
 What each mode proves:
 
@@ -227,7 +228,7 @@ The kept database is outside the names the sweeps remove (`ATTEMPT_*`), so it st
 was below 1, nothing is kept and the command says so: run it again. The template script refuses to replace a
 template that exists. Full mode needs no template.
 
-The whole test suite with credentials, on our own setup (both isolation modes, full mode, Docker): 306 tests in
+The whole test suite with credentials, on our own setup (both isolation modes, full mode, Docker): 307 tests in
 about 63 minutes (with `requirements-postgres.txt` installed too).
 
 ```bash
@@ -327,6 +328,7 @@ after every batch so `--resume` starts from the last trained batch), `--cell-cre
 .venv/bin/python scripts/audit_table.py                      # scripted attempts: the official verdict beside our reward
 .venv/bin/python scripts/sensitivity_table.py <run folders>  # saved reports rescored under other reward settings
 .venv-tinker/bin/python scripts/analyze_run.py <run folder>     # a finished training run: did the reward rise
+.venv-tinker/bin/python scripts/analyze_run.py <run folder> --compare <run folder> --figure <file.png>  # runs on one chart
 .venv-tinker/bin/python scripts/shortcut_report.py <folders>    # what saved attempts did that a reward could be gamed with
 .venv-tinker/bin/python scripts/timing_report.py <folders>      # time per phase, share of a batch
 ```
@@ -429,7 +431,7 @@ run time (`elt_rlvr/elt_bench.py`), with the two evaluation files pinned by hash
 - `docker/attempt.Dockerfile`, `requirements-attempt.txt`: the image for local attempts (dbt and DuckDB, no network)
 - `scripts/`: `run_rollout.py` (one model attempt), `run_group.py` (a group; `--model-path` samples from saved
   weights), `train.py` (training), `analyze_run.py` (a finished run: slope of reward on batch number with a fixed
-  rule, per-batch table, plot), `shortcut_report.py` (saved attempts: shortcut log counts, rebuild outcomes, a scan
+  rule, per-batch table, plot; `--figure` draws several runs on one chart), `shortcut_report.py` (saved attempts: shortcut log counts, rebuild outcomes, a scan
   of the final SQL), `timing_report.py` (time per phase and share of a batch), `audit_table.py`,
   `sensitivity_table.py`, `compare_credit.py`, `rebuild_saved.py` (the rebuild check again on saved attempts),
   `reward_evidence.py`

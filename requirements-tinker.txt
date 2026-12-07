@@ -10,3 +10,5 @@ pytest-asyncio>=0.23.0
 # The grader pins numpy 1.26.4 (as in the official ELT-Bench evaluation). pyarrow 26 needs numpy 2 and fails to import,
 # which breaks tinker_cookbook.rl.train (it imports datasets, which imports pyarrow). 25.0.0 runs with numpy 1.x.
 pyarrow==25.0.0
+# Only for the figure of scripts/analyze_run.py (--figure). It installs beside numpy 1.26.4 and changes no other pin.
+matplotlib==3.11.2

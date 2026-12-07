@@ -138,6 +138,12 @@ outcomes, the shortcut log's counts, every attempt at reward 0 or below, and a p
 `<run folder>/analysis` and refuses a folder inside the repository. A slope says the reward rose over the batches
 of one run on its training task. It is not a held-out evaluation and has no control run beside it.
 
+`python scripts/analyze_run.py <run folder> --compare <run folder> --figure <file.png>` draws several runs on one
+chart instead: the mean reward of each batch under the cell rule against the batch number, one line per run,
+labelled "Run 1", "Run 2" in the order given, the reward axis from 0 to 1. It prints the numbers it drew and
+writes no analysis file. The picture holds batch means only, so it may be saved inside the repository. It needs
+matplotlib (`requirements-tinker.txt`); the figure below was made this way.
+
 `python scripts/run_group.py --model-path <tinker:// sampler weights>` samples a group from saved weights, for
 example a run's `final_sampler_path`, with no training.
 
@@ -300,6 +306,14 @@ show: anything on another task. The run was repeated once (next section).
 The same command from a clean checkout of the same code (tag `run-dec5`), with only the output folder changed. The
 settings recorded in the two `run.json` files are identical. The rule was fixed before the repeat: "repeated" if the
 95% interval of the slope is above 0, otherwise "did not repeat". Result: **repeated**.
+
+![Mean reward per batch of the two 30-batch runs](figures/training_two_runs.png)
+
+Mean reward of each batch of 8 attempts under the cell rule, the rule both runs trained on. Run 1 is the first run
+(2026-12-05), Run 2 the repeat (2026-12-06). Batches are numbered from 0. Batch 27 of Run 1 is the constant batch:
+all 8 attempts scored 1, so it was sampled and not trained. One point is one group of 8 and is noisy (the standard
+deviation of a group mean is 0.12 to 0.15): the two lines show the trend, not single batches. Made from the saved
+records by `scripts/analyze_run.py <first run> --compare <repeat> --figure docs/figures/training_two_runs.png`.
 
 | | first run (2026-12-05) | repeat (2026-12-06) |
 |---|---|---|
