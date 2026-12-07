@@ -16,6 +16,21 @@ can walk through any part of it.
 
 Design doc: https://docs.google.com/document/d/1hSBbEv516gR6V50bGJ0dPGHfjXFs142DHzWJZuUQYpI/edit
 
+Contents:
+
+- [The three graded requirements](#the-three-graded-requirements)
+- [Local test (no credentials)](#local-test-no-credentials)
+- [Scripted attempts](#scripted-attempts)
+- [Adding a warehouse](#adding-a-warehouse)
+- [How grading works](#how-grading-works)
+- [Snowflake attempts and the model loop (credentialed)](#snowflake-attempts-and-the-model-loop-credentialed)
+- [Known limits](#known-limits)
+- [Training (costs money)](#training-costs-money)
+- [Reports](#reports)
+- [The audit table](#the-audit-table)
+- [What is reused and what is ours](#what-is-reused-and-what-is-ours)
+- [Repository layout](#repository-layout)
+
 ## The three graded requirements
 
 Every command in this section runs on a stock ELT-Bench setup. It uses ELT-Bench's own Snowflake logins (the

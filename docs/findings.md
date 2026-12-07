@@ -59,7 +59,7 @@ Qwen3.6-35B-A3B FAILED screen v1 under the rule as written. One-shot SQL screen,
 
 Why v1 was a weak stand-in for the real task:
 
-- Blind prompt. The source schemas list column names and descriptions but no types or values. One numeric source column is stored as formatted text. Four of the five positions SQL errors were that cast. An agent with tools could look.
+- Blind prompt. The source schemas list column names and descriptions but no types or values. One source column needed a type cast that the prompt did not reveal. Four of the five positions SQL errors were that cast. An agent with tools could look.
 - The 16,384-token cap with heavy thinking. Six of 16 answers were still thinking when cut off and counted as not run. If all six had run, the total would have been 9 of 16 and the verdict would have flipped. The cap was set before results and was not changed afterwards.
 
 Finding: per-turn thinking length must be controlled in real attempts. One turn used 12,000 tokens on average and hit the cap in 6 of 16 answers. With a 64K context, a few such turns would fill the window before a multi-turn attempt ends, so a cap per turn, a lower thinking setting, or thinking off is a design requirement of the environment, not a detail.
@@ -328,8 +328,8 @@ Changed: scripts/load_s3.py reloads the files from ELT-Bench's own data.sh scrip
   rebuild 48 s. Tinker's own bill was not checked.
 - Reply errors: 0 malformed tool calls, 0 unparseable replies, 0 truncated replies.
 - What it did: read the task files one per turn (7 turns), checked the tools, queried Snowflake from Python to list
-  tables and sample rows, saw that one numeric column is stored as formatted text, wrote dbt_project.yml and a profiles.yml in
-  its home folder, wrote both models, ran dbt, queried the results.
+  tables and sample rows, saw that one source column needed a type cast the prompt did not reveal, wrote
+  dbt_project.yml and a profiles.yml in its home folder, wrote both models, ran dbt, queried the results.
 - Where it struggled: `dbt init` is interactive and failed, so it wrote the project by hand; it put Jinja into a
   schema.yml, which broke dbt's parsing until it deleted the file; it rewrote positions.sql three times and
   locations.sql four times before running dbt once; four of its own queries failed on slips (an invalid SHOW
